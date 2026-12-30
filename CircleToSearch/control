@@ -1,0 +1,9 @@
+Package: com.cts.circletosearch
+Name: CircleToSearch
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: Lightweight Android-style Circle to Search for iOS 16 (Home Bar long press, Google Lens visual search, offline Vision OCR & Translate).
+Maintainer: CircleToSearch
+Author: CircleToSearch
+Section: Tweaks
+Depends: mobilesubstrate (>= 0.9.5000)
