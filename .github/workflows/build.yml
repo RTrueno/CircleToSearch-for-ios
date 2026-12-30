@@ -1,0 +1,45 @@
+name: Build CircleToSearch DEB
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Theos
+        uses: beerpiss/theos-action@v1
+        with:
+          theos-sdks: 'https://github.com/theos/sdks'
+          cache: true
+
+      - name: Build rootless DEB
+        run: |
+          mkdir -p dist/rootless dist/rootful
+          make clean package FINALPACKAGE=1
+          cp packages/*.deb dist/rootless/
+        env:
+          THEOS_PACKAGE_SCHEME: rootless
+
+      - name: Build rootful DEB
+        run: |
+          make clean package FINALPACKAGE=1
+          cp packages/*.deb dist/rootful/
+        env:
+          THEOS_PACKAGE_SCHEME: ""
+
+      - name: List built packages
+        run: |
+          ls -la dist/rootless dist/rootful
+
+      - name: Upload DEB artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: CircleToSearch-debs
+          path: dist/
