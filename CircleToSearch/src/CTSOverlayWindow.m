@@ -1,7 +1,6 @@
 #import "CTSOverlayWindow.h"
 #import "CTSLensUploader.h"
 #import <QuartzCore/QuartzCore.h>
-#import <WebKit/WebKit.h>
 
 typedef NS_ENUM(NSInteger, CTSCornerHandle) {
     CTSCornerHandleNone = 0,
@@ -9,6 +8,12 @@ typedef NS_ENUM(NSInteger, CTSCornerHandle) {
     CTSCornerHandleTopRight,
     CTSCornerHandleBottomLeft,
     CTSCornerHandleBottomRight
+};
+
+typedef NS_ENUM(NSInteger, CTSSheetMode) {
+    CTSSheetModeSearch = 0,
+    CTSSheetModeOCR,
+    CTSSheetModeTranslate
 };
 
 #pragma mark - Selection View (Freehand Circle + Adjustable Android Crop Box)
@@ -291,9 +296,9 @@ typedef NS_ENUM(NSInteger, CTSCornerHandle) {
 
 @end
 
-#pragma mark - Overlay View Controller
+#pragma mark - Overlay View Controller (100% Native UIKit)
 
-@interface CTSOverlayViewController : UIViewController <CTSSelectionViewDelegate, WKNavigationDelegate>
+@interface CTSOverlayViewController : UIViewController <CTSSelectionViewDelegate>
 @property (nonatomic, strong) UIImage *capturedImage;
 @property (nonatomic, copy) void (^onDismiss)(void);
 @end
@@ -307,19 +312,23 @@ typedef NS_ENUM(NSInteger, CTSCornerHandle) {
     UIButton *_closeButton;
     UIView *_bottomBar;
 
-    // Draggable Results Bottom Sheet
+    // Native Draggable Results Bottom Sheet
     UIView *_sheetView;
     UIImageView *_sheetThumbView;
     UILabel *_sheetTitleLabel;
-    WKWebView *_webView;
     UIActivityIndicatorView *_spinner;
     UILabel *_statusLabel;
-    UIView *_ocrContainerView;
-    UITextView *_ocrTextView;
+    UITextView *_resultTextView;
+    UIButton *_primaryActionButton;
+    UIButton *_secondaryActionButton;
 
     UIImage *_lastCroppedImage;
+    NSString *_lastOCRText;
+    NSString *_lastTranslatedText;
     NSURL *_currentResultURL;
     BOOL _sheetVisible;
+    BOOL _searchFailed;
+    CTSSheetMode _sheetMode;
     CGFloat _sheetStartTop;
     NSUInteger _requestGeneration;
 }
@@ -349,7 +358,7 @@ typedef NS_ENUM(NSInteger, CTSCornerHandle) {
     _selectionView.delegate = self;
     [self.view addSubview:_selectionView];
 
-    // 3. Lightweight Google 4-color glowing border (GPU CAGradientLayer, zero particle lag)
+    // 3. Lightweight Google 4-color glowing border (GPU CAGradientLayer)
     [self setupEdgeGlow];
 
     // 4. Top close button & Android hint pill
@@ -358,10 +367,9 @@ typedef NS_ENUM(NSInteger, CTSCornerHandle) {
     // 5. Bottom Android floating search/OCR/translate bar
     [self setupBottomBar];
 
-    // 6. Draggable results bottom sheet
+    // 6. Native draggable results bottom sheet
     [self setupBottomSheet];
 
-    // Entrance animation
     self.view.alpha = 0.0;
     [UIView animateWithDuration:0.18 animations:^{
         self.view.alpha = 1.0;
@@ -431,6 +439,8 @@ typedef NS_ENUM(NSInteger, CTSCornerHandle) {
     btn.tintColor = [UIColor whiteColor];
     [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     btn.titleLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
+    btn.titleLabel.adjustsFontSizeToFitWidth = YES;
+    btn.titleLabel.minimumScaleFactor = 0.8;
     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:14.0 weight:UIImageSymbolWeightMedium];
     [btn setImage:[UIImage systemImageNamed:symbol withConfiguration:cfg] forState:UIControlStateNormal];
     [btn setTitle:[NSString stringWithFormat:@" %@", title] forState:UIControlStateNormal];
@@ -473,15 +483,15 @@ typedef NS_ENUM(NSInteger, CTSCornerHandle) {
     CGFloat w = self.view.bounds.size.width;
     CGFloat h = self.view.bounds.size.height;
 
-    _sheetView = [[UIView alloc] initWithFrame:CGRectMake(0.0, h, w, h * 0.90)];
-    _sheetView.backgroundColor = [UIColor colorWithRed:0.10 green:0.10 blue:0.12 alpha:1.0];
+    _sheetView = [[UIView alloc] initWithFrame:CGRectMake(0.0, h, w, h * 0.56)];
+    _sheetView.backgroundColor = [UIColor colorWithRed:0.10 green:0.10 blue:0.12 alpha:0.98];
     _sheetView.layer.cornerRadius = 24.0;
     _sheetView.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
     _sheetView.clipsToBounds = YES;
 
     // Header + drag area
     UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, w, 58.0)];
-    header.backgroundColor = [UIColor colorWithRed:0.13 green:0.13 blue:0.16 alpha:1.0];
+    header.backgroundColor = [UIColor colorWithRed:0.14 green:0.14 blue:0.17 alpha:1.0];
 
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleSheetPan:)];
     [header addGestureRecognizer:pan];
@@ -499,28 +509,21 @@ typedef NS_ENUM(NSInteger, CTSCornerHandle) {
     _sheetThumbView.layer.borderWidth = 1.0;
     [header addSubview:_sheetThumbView];
 
-    _sheetTitleLabel = [[UILabel alloc] initWithFrame:CGRectMake(54.0, 18.0, w - 180.0, 32.0)];
+    _sheetTitleLabel = [[UILabel alloc] initWithFrame:CGRectMake(54.0, 18.0, w - 144.0, 32.0)];
     _sheetTitleLabel.text = @"Google Объектив";
     _sheetTitleLabel.textColor = [UIColor whiteColor];
     _sheetTitleLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightSemibold];
     [header addSubview:_sheetTitleLabel];
 
-    UIButton *sheetOcrBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    sheetOcrBtn.frame = CGRectMake(w - 118.0, 18.0, 32.0, 32.0);
-    sheetOcrBtn.tintColor = [UIColor whiteColor];
-    [sheetOcrBtn setImage:[UIImage systemImageNamed:@"doc.text.viewfinder"] forState:UIControlStateNormal];
-    [sheetOcrBtn addTarget:self action:@selector(handleOCRButton) forControlEvents:UIControlEventTouchUpInside];
-    [header addSubview:sheetOcrBtn];
-
     UIButton *safariBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    safariBtn.frame = CGRectMake(w - 80.0, 18.0, 32.0, 32.0);
+    safariBtn.frame = CGRectMake(w - 82.0, 18.0, 32.0, 32.0);
     safariBtn.tintColor = [UIColor whiteColor];
     [safariBtn setImage:[UIImage systemImageNamed:@"safari"] forState:UIControlStateNormal];
     [safariBtn addTarget:self action:@selector(handleOpenInSafari) forControlEvents:UIControlEventTouchUpInside];
     [header addSubview:safariBtn];
 
     UIButton *collapseBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    collapseBtn.frame = CGRectMake(w - 42.0, 18.0, 32.0, 32.0);
+    collapseBtn.frame = CGRectMake(w - 44.0, 18.0, 32.0, 32.0);
     collapseBtn.tintColor = [UIColor whiteColor];
     [collapseBtn setImage:[UIImage systemImageNamed:@"chevron.down.circle.fill"] forState:UIControlStateNormal];
     [collapseBtn addTarget:self action:@selector(hideBottomSheet) forControlEvents:UIControlEventTouchUpInside];
@@ -528,67 +531,93 @@ typedef NS_ENUM(NSInteger, CTSCornerHandle) {
 
     [_sheetView addSubview:header];
 
-    // WKWebView for Google Lens / Translate results
-    WKWebViewConfiguration *wkCfg = [WKWebViewConfiguration new];
-    wkCfg.allowsInlineMediaPlayback = YES;
-    _webView = [[WKWebView alloc] initWithFrame:CGRectMake(0.0, 58.0, w, _sheetView.bounds.size.height - 58.0) configuration:wkCfg];
-    _webView.navigationDelegate = self;
-    _webView.opaque = NO;
-    _webView.backgroundColor = [UIColor colorWithRed:0.10 green:0.10 blue:0.12 alpha:1.0];
-    _webView.customUserAgent = @"Mozilla/5.0 (iPhone; CPU iPhone OS 16_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1";
-    [_sheetView addSubview:_webView];
-
-    // Loading spinner & status
-    _spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
+    // Native status row (spinner + message)
+    _spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
     _spinner.color = [UIColor whiteColor];
-    _spinner.center = CGPointMake(w * 0.5, 160.0);
+    _spinner.frame = CGRectMake(18.0, 72.0, 24.0, 24.0);
     _spinner.hidesWhenStopped = YES;
     [_sheetView addSubview:_spinner];
 
-    _statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(24.0, 195.0, w - 48.0, 60.0)];
-    _statusLabel.textColor = [UIColor colorWithWhite:0.82 alpha:1.0];
-    _statusLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightRegular];
-    _statusLabel.textAlignment = NSTextAlignmentCenter;
-    _statusLabel.numberOfLines = 3;
-    _statusLabel.hidden = YES;
+    _statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(48.0, 66.0, w - 64.0, 38.0)];
+    _statusLabel.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
+    _statusLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightMedium];
+    _statusLabel.numberOfLines = 2;
+    _statusLabel.text = @"";
     [_sheetView addSubview:_statusLabel];
 
-    // Offline Vision OCR panel (hidden by default)
-    _ocrContainerView = [[UIView alloc] initWithFrame:_webView.frame];
-    _ocrContainerView.backgroundColor = [UIColor colorWithRed:0.10 green:0.10 blue:0.12 alpha:1.0];
-    _ocrContainerView.hidden = YES;
+    // Native selectable text card (OCR / instant Translation)
+    CGFloat textY = 110.0;
+    CGFloat textH = _sheetView.bounds.size.height - textY - 96.0;
+    _resultTextView = [[UITextView alloc] initWithFrame:CGRectMake(16.0, textY, w - 32.0, textH)];
+    _resultTextView.backgroundColor = [UIColor colorWithRed:0.16 green:0.16 blue:0.19 alpha:1.0];
+    _resultTextView.textColor = [UIColor whiteColor];
+    _resultTextView.font = [UIFont systemFontOfSize:16.0];
+    _resultTextView.editable = NO;
+    _resultTextView.selectable = YES;
+    _resultTextView.layer.cornerRadius = 14.0;
+    _resultTextView.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.08].CGColor;
+    _resultTextView.layer.borderWidth = 1.0;
+    _resultTextView.textContainerInset = UIEdgeInsetsMake(12.0, 12.0, 12.0, 12.0);
+    _resultTextView.hidden = YES;
+    [_sheetView addSubview:_resultTextView];
 
-    _ocrTextView = [[UITextView alloc] initWithFrame:CGRectMake(16.0, 14.0, w - 32.0, 220.0)];
-    _ocrTextView.backgroundColor = [UIColor colorWithRed:0.16 green:0.16 blue:0.19 alpha:1.0];
-    _ocrTextView.textColor = [UIColor whiteColor];
-    _ocrTextView.font = [UIFont systemFontOfSize:16.0];
-    _ocrTextView.editable = NO;
-    _ocrTextView.selectable = YES;
-    _ocrTextView.layer.cornerRadius = 14.0;
-    _ocrTextView.textContainerInset = UIEdgeInsetsMake(12.0, 12.0, 12.0, 12.0);
-    [_ocrContainerView addSubview:_ocrTextView];
+    // Action buttons row
+    CGFloat btnY = _sheetView.bounds.size.height - 82.0;
+    CGFloat halfW = (w - 42.0) * 0.5;
 
-    UIButton *copyBtn = [self makePillActionButtonWithTitle:@"Копировать" symbol:@"doc.on.doc" action:@selector(handleCopyOCR)];
-    copyBtn.frame = CGRectMake(16.0, 248.0, (w - 42.0) * 0.5, 42.0);
-    copyBtn.backgroundColor = [UIColor colorWithRed:0.26 green:0.52 blue:0.96 alpha:1.0];
-    [_ocrContainerView addSubview:copyBtn];
+    _primaryActionButton = [self makePillActionButtonWithTitle:@"Открыть Lens" symbol:@"safari" action:@selector(handlePrimaryAction)];
+    _primaryActionButton.frame = CGRectMake(16.0, btnY, halfW, 44.0);
+    _primaryActionButton.backgroundColor = [UIColor colorWithRed:0.26 green:0.52 blue:0.96 alpha:1.0];
+    [_sheetView addSubview:_primaryActionButton];
 
-    UIButton *trBtn = [self makePillActionButtonWithTitle:@"Перевести" symbol:@"character.bubble" action:@selector(handleTranslateOCR)];
-    trBtn.frame = CGRectMake(26.0 + (w - 42.0) * 0.5, 248.0, (w - 42.0) * 0.5, 42.0);
-    [_ocrContainerView addSubview:trBtn];
+    _secondaryActionButton = [self makePillActionButtonWithTitle:@"Перевести" symbol:@"character.bubble" action:@selector(handleSecondaryAction)];
+    _secondaryActionButton.frame = CGRectMake(26.0 + halfW, btnY, halfW, 44.0);
+    [_sheetView addSubview:_secondaryActionButton];
 
-    [_sheetView addSubview:_ocrContainerView];
     [self.view addSubview:_sheetView];
+}
+
+- (void)configureButtonsForMode {
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:13.5 weight:UIImageSymbolWeightMedium];
+    if (_sheetMode == CTSSheetModeSearch) {
+        if (_searchFailed) {
+            if (_lastOCRText.length > 0) {
+                [_primaryActionButton setImage:[UIImage systemImageNamed:@"magnifyingglass" withConfiguration:cfg] forState:UIControlStateNormal];
+                [_primaryActionButton setTitle:@" Искать текст" forState:UIControlStateNormal];
+            } else {
+                [_primaryActionButton setImage:[UIImage systemImageNamed:@"arrow.clockwise" withConfiguration:cfg] forState:UIControlStateNormal];
+                [_primaryActionButton setTitle:@" Повторить Lens" forState:UIControlStateNormal];
+            }
+            [_secondaryActionButton setImage:[UIImage systemImageNamed:@"photo" withConfiguration:cfg] forState:UIControlStateNormal];
+            [_secondaryActionButton setTitle:@" Яндекс Картинки" forState:UIControlStateNormal];
+        } else {
+            [_primaryActionButton setImage:[UIImage systemImageNamed:@"safari" withConfiguration:cfg] forState:UIControlStateNormal];
+            [_primaryActionButton setTitle:@" Открыть Lens" forState:UIControlStateNormal];
+            [_secondaryActionButton setImage:[UIImage systemImageNamed:@"character.bubble" withConfiguration:cfg] forState:UIControlStateNormal];
+            [_secondaryActionButton setTitle:@" Перевести" forState:UIControlStateNormal];
+        }
+    } else if (_sheetMode == CTSSheetModeOCR) {
+        [_primaryActionButton setImage:[UIImage systemImageNamed:@"doc.on.doc" withConfiguration:cfg] forState:UIControlStateNormal];
+        [_primaryActionButton setTitle:@" Копировать" forState:UIControlStateNormal];
+        [_secondaryActionButton setImage:[UIImage systemImageNamed:@"character.bubble" withConfiguration:cfg] forState:UIControlStateNormal];
+        [_secondaryActionButton setTitle:@" Перевести" forState:UIControlStateNormal];
+    } else {
+        [_primaryActionButton setImage:[UIImage systemImageNamed:@"doc.on.doc" withConfiguration:cfg] forState:UIControlStateNormal];
+        [_primaryActionButton setTitle:@" Копировать" forState:UIControlStateNormal];
+        [_secondaryActionButton setImage:[UIImage systemImageNamed:@"safari" withConfiguration:cfg] forState:UIControlStateNormal];
+        [_secondaryActionButton setTitle:@" В Safari" forState:UIControlStateNormal];
+    }
 }
 
 #pragma mark - Sheet Animations & Gestures
 
-- (void)showBottomSheetHalf {
+- (void)showBottomSheet {
     _sheetVisible = YES;
     CGFloat h = self.view.bounds.size.height;
-    [UIView animateWithDuration:0.32 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.4 options:UIViewAnimationOptionCurveEaseOut animations:^{
+    CGFloat targetY = h - _sheetView.bounds.size.height;
+    [UIView animateWithDuration:0.30 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.4 options:UIViewAnimationOptionCurveEaseOut animations:^{
         CGRect f = self->_sheetView.frame;
-        f.origin.y = h * 0.45;
+        f.origin.y = targetY;
         self->_sheetView.frame = f;
         self->_bottomBar.alpha = 0.0;
     } completion:nil];
@@ -597,7 +626,7 @@ typedef NS_ENUM(NSInteger, CTSCornerHandle) {
 - (void)hideBottomSheet {
     _sheetVisible = NO;
     CGFloat h = self.view.bounds.size.height;
-    [UIView animateWithDuration:0.24 animations:^{
+    [UIView animateWithDuration:0.22 animations:^{
         CGRect f = self->_sheetView.frame;
         f.origin.y = h;
         self->_sheetView.frame = f;
@@ -607,12 +636,12 @@ typedef NS_ENUM(NSInteger, CTSCornerHandle) {
 
 - (void)handleSheetPan:(UIPanGestureRecognizer *)pan {
     CGFloat h = self.view.bounds.size.height;
+    CGFloat openTop = h - _sheetView.bounds.size.height;
     if (pan.state == UIGestureRecognizerStateBegan) {
         _sheetStartTop = _sheetView.frame.origin.y;
     } else if (pan.state == UIGestureRecognizerStateChanged) {
         CGPoint t = [pan translationInView:self.view];
-        CGFloat minTop = h * 0.10;
-        CGFloat newY = MAX(minTop, _sheetStartTop + t.y);
+        CGFloat newY = MAX(openTop, _sheetStartTop + t.y);
         CGRect f = _sheetView.frame;
         f.origin.y = newY;
         _sheetView.frame = f;
@@ -620,15 +649,14 @@ typedef NS_ENUM(NSInteger, CTSCornerHandle) {
         CGFloat currentY = _sheetView.frame.origin.y;
         CGFloat velY = [pan velocityInView:self.view].y;
 
-        if (velY > 700.0 || currentY > h * 0.72) {
+        if (velY > 600.0 || currentY > openTop + 120.0) {
             [self hideBottomSheet];
             return;
         }
 
-        CGFloat targetY = (velY < -500.0 || currentY < h * 0.28) ? (h * 0.10) : (h * 0.45);
-        [UIView animateWithDuration:0.28 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.3 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        [UIView animateWithDuration:0.24 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.3 options:UIViewAnimationOptionCurveEaseOut animations:^{
             CGRect f = self->_sheetView.frame;
-            f.origin.y = targetY;
+            f.origin.y = openTop;
             self->_sheetView.frame = f;
         } completion:nil];
     }
@@ -652,6 +680,8 @@ typedef NS_ENUM(NSInteger, CTSCornerHandle) {
     UIImage *cropped = [CTSLensUploader cropImage:self.capturedImage toRect:rect inViewBounds:self.view.bounds];
     if (!cropped) return;
     _lastCroppedImage = cropped;
+    _lastOCRText = nil;
+    _lastTranslatedText = nil;
     [self performLensSearchWithImage:cropped];
 }
 
@@ -666,42 +696,72 @@ typedef NS_ENUM(NSInteger, CTSCornerHandle) {
     return self.capturedImage;
 }
 
+- (void)setStatusMessage:(NSString *)msg spinning:(BOOL)spinning {
+    _statusLabel.text = msg;
+    if (spinning) {
+        [_spinner startAnimating];
+        _statusLabel.frame = CGRectMake(48.0, 66.0, _sheetView.bounds.size.width - 64.0, 38.0);
+    } else {
+        [_spinner stopAnimating];
+        _statusLabel.frame = CGRectMake(18.0, 66.0, _sheetView.bounds.size.width - 36.0, 38.0);
+    }
+}
+
 - (void)performLensSearchWithImage:(UIImage *)image {
     _requestGeneration++;
     NSUInteger gen = _requestGeneration;
 
-    _ocrContainerView.hidden = YES;
-    _webView.hidden = NO;
+    _sheetMode = CTSSheetModeSearch;
+    _searchFailed = NO;
+    _currentResultURL = nil;
     _sheetThumbView.image = image;
     _sheetTitleLabel.text = @"Google Объектив";
-    _statusLabel.text = @"Поиск в Google Объектив...";
-    _statusLabel.hidden = NO;
-    [_spinner startAnimating];
-    [self showBottomSheetHalf];
+    _resultTextView.hidden = YES;
+    _resultTextView.text = @"";
+    [self setStatusMessage:@"Ищу объект в Google Объектив..." spinning:YES];
+    [self configureButtonsForMode];
+    [self showBottomSheet];
 
     __weak typeof(self) weakSelf = self;
+
+    // Parallel offline Vision OCR so text is available instantly even if Google is slow
+    [CTSLensUploader recognizeTextInImage:image completion:^(NSString * _Nullable text) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_requestGeneration != gen) return;
+        if (text.length > 0) {
+            strongSelf->_lastOCRText = text;
+            if (strongSelf->_sheetMode == CTSSheetModeSearch) {
+                strongSelf->_resultTextView.text = text;
+                strongSelf->_resultTextView.hidden = NO;
+                [strongSelf configureButtonsForMode];
+            }
+        }
+    }];
+
+    // In-process multipart upload
     [CTSLensUploader uploadImage:image completion:^(NSURL * _Nullable resultURL, NSString * _Nullable htmlBody, NSError * _Nullable error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf || strongSelf->_requestGeneration != gen) return;
 
-        if (error && !resultURL && htmlBody.length == 0) {
-            [strongSelf->_spinner stopAnimating];
-            strongSelf->_statusLabel.text = @"Не удалось подключиться к Google Lens.\nПроверьте интернет/VPN или нажмите «Текст».";
-            strongSelf->_statusLabel.hidden = NO;
+        if (resultURL) {
+            strongSelf->_currentResultURL = resultURL;
+            strongSelf->_searchFailed = NO;
+            [strongSelf setStatusMessage:@"Готово! Открываю Google Объектив..." spinning:NO];
+            [strongSelf configureButtonsForMode];
+
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) inner = weakSelf;
+                if (!inner || inner->_requestGeneration != gen) return;
+                [CTSLensUploader openURLFromSpringBoard:resultURL];
+                [inner handleDismiss];
+            });
             return;
         }
 
-        strongSelf->_currentResultURL = resultURL;
-        if (htmlBody.length > 0 && resultURL) {
-            [strongSelf->_webView loadHTMLString:htmlBody baseURL:resultURL];
-        } else if (resultURL) {
-            NSURLRequest *req = [NSURLRequest requestWithURL:resultURL];
-            [strongSelf->_webView loadRequest:req];
-        } else {
-            [strongSelf->_spinner stopAnimating];
-            strongSelf->_statusLabel.text = @"Google не вернул ссылку. Попробуйте ещё раз.";
-            strongSelf->_statusLabel.hidden = NO;
-        }
+        strongSelf->_searchFailed = YES;
+        NSString *errMsg = error ? @"Нет ответа от Google Lens.\nПроверьте интернет или включите VPN." : @"Google не вернул ссылку.\nПопробуйте поиск по тексту или Яндекс Картинки.";
+        [strongSelf setStatusMessage:errMsg spinning:NO];
+        [strongSelf configureButtonsForMode];
     }];
 }
 
@@ -719,24 +779,27 @@ typedef NS_ENUM(NSInteger, CTSCornerHandle) {
     _requestGeneration++;
     NSUInteger gen = _requestGeneration;
 
+    _sheetMode = CTSSheetModeOCR;
     _sheetThumbView.image = target;
     _sheetTitleLabel.text = @"Распознанный текст";
-    _webView.hidden = YES;
-    _ocrContainerView.hidden = NO;
-    _ocrTextView.text = @"Распознаю текст...";
-    [_spinner startAnimating];
-    _statusLabel.hidden = YES;
-    [self showBottomSheetHalf];
+    _resultTextView.hidden = NO;
+    _resultTextView.text = @"";
+    [self setStatusMessage:@"Распознаю текст локально (Vision)..." spinning:YES];
+    [self configureButtonsForMode];
+    [self showBottomSheet];
 
     __weak typeof(self) weakSelf = self;
     [CTSLensUploader recognizeTextInImage:target completion:^(NSString * _Nullable text) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf || strongSelf->_requestGeneration != gen) return;
-        [strongSelf->_spinner stopAnimating];
+
         if (text.length > 0) {
-            strongSelf->_ocrTextView.text = text;
+            strongSelf->_lastOCRText = text;
+            strongSelf->_resultTextView.text = text;
+            [strongSelf setStatusMessage:@"Текст распознан офлайн — можно выделить и скопировать." spinning:NO];
         } else {
-            strongSelf->_ocrTextView.text = @"Текст на выбранной области не найден.";
+            strongSelf->_resultTextView.text = @"";
+            [strongSelf setStatusMessage:@"Текст на выбранной области не найден." spinning:NO];
         }
     }];
 }
@@ -748,14 +811,19 @@ typedef NS_ENUM(NSInteger, CTSCornerHandle) {
     _requestGeneration++;
     NSUInteger gen = _requestGeneration;
 
+    _sheetMode = CTSSheetModeTranslate;
     _sheetThumbView.image = target;
-    _sheetTitleLabel.text = @"Google Переводчик";
-    _ocrContainerView.hidden = YES;
-    _webView.hidden = NO;
-    _statusLabel.text = @"Распознаю и перевожу текст...";
-    _statusLabel.hidden = NO;
-    [_spinner startAnimating];
-    [self showBottomSheetHalf];
+    _sheetTitleLabel.text = @"Перевод";
+    _resultTextView.hidden = NO;
+    _resultTextView.text = @"";
+    [self setStatusMessage:@"Распознаю текст..." spinning:YES];
+    [self configureButtonsForMode];
+    [self showBottomSheet];
+
+    if (_lastOCRText.length > 0) {
+        [self performTranslationForText:_lastOCRText generation:gen];
+        return;
+    }
 
     __weak typeof(self) weakSelf = self;
     [CTSLensUploader recognizeTextInImage:target completion:^(NSString * _Nullable text) {
@@ -763,54 +831,93 @@ typedef NS_ENUM(NSInteger, CTSCornerHandle) {
         if (!strongSelf || strongSelf->_requestGeneration != gen) return;
 
         if (text.length == 0) {
-            [strongSelf->_spinner stopAnimating];
-            strongSelf->_statusLabel.text = @"Текст для перевода не найден.\nОбведите нужную фразу поточнее.";
-            strongSelf->_statusLabel.hidden = NO;
+            [strongSelf setStatusMessage:@"Текст для перевода не найден.\nОбведите нужную фразу поточнее." spinning:NO];
             return;
         }
-        [strongSelf openGoogleTranslateForText:text];
+        strongSelf->_lastOCRText = text;
+        [strongSelf performTranslationForText:text generation:gen];
     }];
 }
 
-- (void)openGoogleTranslateForText:(NSString *)text {
-    NSString *trimmed = text.length > 1500 ? [text substringToIndex:1500] : text;
-    NSString *encoded = [trimmed stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
-    NSString *urlStr = [NSString stringWithFormat:@"https://translate.google.com/?sl=auto&tl=ru&text=%@&op=translate", encoded ?: @""];
-    NSURL *url = [NSURL URLWithString:urlStr];
-    if (!url) return;
+- (void)performTranslationForText:(NSString *)text generation:(NSUInteger)gen {
+    [self setStatusMessage:@"Перевожу..." spinning:YES];
+    NSString *encoded = [CTSLensUploader percentEncodeQueryValue:(text.length > 1500 ? [text substringToIndex:1500] : text)];
+    _currentResultURL = [NSURL URLWithString:[NSString stringWithFormat:@"https://translate.google.com/?sl=auto&tl=ru&text=%@&op=translate", encoded]];
 
-    _ocrContainerView.hidden = YES;
-    _webView.hidden = NO;
-    _sheetTitleLabel.text = @"Google Переводчик";
-    _currentResultURL = url;
-    [_webView loadRequest:[NSURLRequest requestWithURL:url]];
+    __weak typeof(self) weakSelf = self;
+    [CTSLensUploader translateText:text targetLanguage:@"ru" completion:^(NSString * _Nullable translatedText, NSString * _Nullable detectedLang, NSError * _Nullable error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_requestGeneration != gen) return;
+
+        if (translatedText.length > 0) {
+            strongSelf->_lastTranslatedText = translatedText;
+            strongSelf->_resultTextView.text = translatedText;
+            NSString *langTag = detectedLang.length > 0 ? [NSString stringWithFormat:@" (%@ → ru)", detectedLang] : @"";
+            [strongSelf setStatusMessage:[NSString stringWithFormat:@"Перевод готов%@:", langTag] spinning:NO];
+            return;
+        }
+
+        strongSelf->_resultTextView.text = text;
+        [strongSelf setStatusMessage:@"Не удалось перевести онлайн (проверьте интернет/VPN).\nПоказан оригинал — можно открыть в Safari." spinning:NO];
+    }];
 }
 
-- (void)handleCopyOCR {
-    if (_ocrTextView.text.length > 0) {
-        [UIPasteboard generalPasteboard].string = _ocrTextView.text;
+- (void)handlePrimaryAction {
+    if (_sheetMode == CTSSheetModeSearch) {
+        if (_searchFailed && _lastOCRText.length > 0) {
+            NSString *encoded = [CTSLensUploader percentEncodeQueryValue:(_lastOCRText.length > 400 ? [_lastOCRText substringToIndex:400] : _lastOCRText)];
+            NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://www.google.com/search?q=%@", encoded]];
+            [CTSLensUploader openURLFromSpringBoard:url];
+            [self handleDismiss];
+            return;
+        }
+        if (_currentResultURL) {
+            [CTSLensUploader openURLFromSpringBoard:_currentResultURL];
+            [self handleDismiss];
+            return;
+        }
+        [self handleSearchFullOrSelected];
+        return;
+    }
+
+    NSString *toCopy = (_sheetMode == CTSSheetModeTranslate && _lastTranslatedText.length > 0) ? _lastTranslatedText : _resultTextView.text;
+    if (toCopy.length > 0) {
+        [UIPasteboard generalPasteboard].string = toCopy;
         UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
         [haptic impactOccurred];
-        _sheetTitleLabel.text = @"Скопировано!";
+        [self setStatusMessage:@"Скопировано в буфер обмена!" spinning:NO];
     }
 }
 
-- (void)handleTranslateOCR {
-    if (_ocrTextView.text.length > 0) {
-        [self openGoogleTranslateForText:_ocrTextView.text];
+- (void)handleSecondaryAction {
+    if (_sheetMode == CTSSheetModeSearch && _searchFailed) {
+        NSURL *url = [NSURL URLWithString:@"https://yandex.ru/images/touch/search?rpt=imageview"];
+        [CTSLensUploader openURLFromSpringBoard:url];
+        [self handleDismiss];
+        return;
     }
+
+    if (_sheetMode == CTSSheetModeTranslate) {
+        [self handleOpenInSafari];
+        return;
+    }
+
+    [self handleTranslateButton];
 }
 
 - (void)handleOpenInSafari {
-    NSURL *url = _webView.URL ?: _currentResultURL;
+    NSURL *url = _currentResultURL;
+    if (!url && _lastOCRText.length > 0) {
+        NSString *encoded = [CTSLensUploader percentEncodeQueryValue:(_lastOCRText.length > 400 ? [_lastOCRText substringToIndex:400] : _lastOCRText)];
+        url = [NSURL URLWithString:[NSString stringWithFormat:@"https://www.google.com/search?q=%@", encoded]];
+    }
     if (!url) return;
-    [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+    [CTSLensUploader openURLFromSpringBoard:url];
     [self handleDismiss];
 }
 
 - (void)handleDismiss {
-    [_webView stopLoading];
-    _webView.navigationDelegate = nil;
+    _requestGeneration++;
     [UIView animateWithDuration:0.16 animations:^{
         self.view.alpha = 0.0;
     } completion:^(BOOL finished) {
@@ -818,28 +925,6 @@ typedef NS_ENUM(NSInteger, CTSCornerHandle) {
             self.onDismiss();
         }
     }];
-}
-
-#pragma mark - WKNavigationDelegate
-
-- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
-    [_spinner stopAnimating];
-    _statusLabel.hidden = YES;
-    _currentResultURL = webView.URL ?: _currentResultURL;
-}
-
-- (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-    [_spinner stopAnimating];
-    if (error.code == NSURLErrorCancelled) return;
-    _statusLabel.text = @"Ошибка загрузки страницы.";
-    _statusLabel.hidden = NO;
-}
-
-- (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-    [_spinner stopAnimating];
-    if (error.code == NSURLErrorCancelled) return;
-    _statusLabel.text = @"Нет соединения с Google.\nПроверьте интернет или VPN.";
-    _statusLabel.hidden = NO;
 }
 
 @end

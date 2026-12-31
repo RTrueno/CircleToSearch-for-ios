@@ -45,6 +45,18 @@ static BOOL CTSIsDeviceLocked(void) {
     return ((BOOL (*)(id, SEL))objc_msgSend)(lockMgr, lockedSel);
 }
 
+static CGRect CTSHomeBarHotZoneFrame(void) {
+    CGRect screenBounds = [UIScreen mainScreen].bounds;
+    CGFloat width = 150.0;
+    CGFloat height = 24.0;
+    return CGRectMake(
+        (screenBounds.size.width - width) * 0.5,
+        screenBounds.size.height - height,
+        width,
+        height
+    );
+}
+
 @interface CTSActivatorWindow : UIWindow
 @end
 
@@ -58,16 +70,7 @@ static BOOL CTSIsDeviceLocked(void) {
     if ([[CTSOverlayManager sharedManager] isPresented] || CTSIsDeviceLocked()) {
         return NO;
     }
-
-    CGFloat width = 160.0;
-    CGFloat height = 24.0;
-    CGRect hotZone = CGRectMake(
-        (self.bounds.size.width - width) * 0.5,
-        self.bounds.size.height - height,
-        width,
-        height
-    );
-    return CGRectContainsPoint(hotZone, point);
+    return CGRectContainsPoint(self.bounds, point);
 }
 
 @end
@@ -79,7 +82,9 @@ static BOOL CTSIsDeviceLocked(void) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor clearColor];
+    // Non-zero alpha (0.02) is critical so backboardd routes touches to this strip over foreground apps
+    self.view.alpha = 1.0;
+    self.view.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.02];
 
     UILongPressGestureRecognizer *longPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleHomeBarLongPress:)];
     longPress.minimumPressDuration = 0.45;
@@ -108,8 +113,20 @@ static BOOL CTSIsDeviceLocked(void) {
 
 static CTSActivatorWindow *gActivatorWindow = nil;
 
+static void CTSUpdateActivatorFrame(void) {
+    if (!gActivatorWindow) {
+        return;
+    }
+    CGRect hotFrame = CTSHomeBarHotZoneFrame();
+    gActivatorWindow.frame = hotFrame;
+    if (gActivatorWindow.rootViewController) {
+        gActivatorWindow.rootViewController.view.frame = gActivatorWindow.bounds;
+    }
+}
+
 static void CTSInstallActivatorWindow(void) {
     if (gActivatorWindow) {
+        CTSUpdateActivatorFrame();
         return;
     }
 
@@ -117,14 +134,23 @@ static void CTSInstallActivatorWindow(void) {
     if (scene) {
         gActivatorWindow = [[CTSActivatorWindow alloc] initWithWindowScene:scene];
     } else {
-        gActivatorWindow = [[CTSActivatorWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+        gActivatorWindow = [[CTSActivatorWindow alloc] initWithFrame:CTSHomeBarHotZoneFrame()];
     }
 
-    gActivatorWindow.frame = [UIScreen mainScreen].bounds;
+    gActivatorWindow.frame = CTSHomeBarHotZoneFrame();
     gActivatorWindow.windowLevel = UIWindowLevelAlert + 50.0;
     gActivatorWindow.backgroundColor = [UIColor clearColor];
+    gActivatorWindow.clipsToBounds = YES;
     gActivatorWindow.rootViewController = [CTSActivatorController new];
     gActivatorWindow.hidden = NO;
+    CTSUpdateActivatorFrame();
+
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIDeviceOrientationDidChangeNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification *note) {
+        CTSUpdateActivatorFrame();
+    }];
 }
 
 %hook SpringBoard

@@ -1,6 +1,7 @@
 #import "CTSLensUploader.h"
 #import <Vision/Vision.h>
 #import <dlfcn.h>
+#import <objc/message.h>
 
 typedef CFTypeRef (*CTSCreateScreenImageFn)(void);
 
@@ -18,13 +19,24 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     if (request.URL) {
         self.redirectURL = request.URL;
     }
-    // Stop redirect chain here so WKWebView loads the final Google Lens page directly
+    // Stop redirect chain here so Safari opens the final Google Lens URL directly
     completionHandler(nil);
 }
 
 @end
 
 @implementation CTSLensUploader
+
++ (NSString *)percentEncodeQueryValue:(NSString *)value {
+    static NSCharacterSet *allowed = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSMutableCharacterSet *set = [[NSCharacterSet URLQueryAllowedCharacterSet] mutableCopy];
+        [set removeCharactersInString:@"&=+#%?"];
+        allowed = [set copy];
+    });
+    return [value stringByAddingPercentEncodingWithAllowedCharacters:allowed] ?: @"";
+}
 
 + (nullable UIImage *)captureScreenImage {
     static CTSCreateScreenImageFn createScreenImageFn = NULL;
@@ -43,7 +55,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         }
     }
 
-    // Safe fallback: render key scene windows
+    // Safe fallback: render visible scene windows
     CGRect bounds = [UIScreen mainScreen].bounds;
     UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
     format.scale = [UIScreen mainScreen].scale;
@@ -117,7 +129,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 }
 
 + (void)uploadImage:(UIImage *)image completion:(CTSLensUploadCompletion)completion {
-    NSData *jpegData = UIImageJPEGRepresentation(image, 0.82);
+    NSData *jpegData = UIImageJPEGRepresentation(image, 0.80);
     if (!jpegData) {
         dispatch_async(dispatch_get_main_queue(), ^{
             NSError *err = [NSError errorWithDomain:@"CTSLensUploader" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"Не удалось сжать изображение"}];
@@ -133,13 +145,14 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     NSString *boundary = [NSString stringWithFormat:@"----CTSLensBoundary%@", [[NSUUID UUID] UUIDString]];
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
     request.HTTPMethod = @"POST";
-    request.timeoutInterval = 18.0;
+    request.timeoutInterval = 12.0;
 
     [request setValue:[NSString stringWithFormat:@"multipart/form-data; boundary=%@", boundary] forHTTPHeaderField:@"Content-Type"];
     [request setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 16_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1" forHTTPHeaderField:@"User-Agent"];
     [request setValue:@"ru-RU,ru;q=0.9,en;q=0.8" forHTTPHeaderField:@"Accept-Language"];
     [request setValue:@"https://lens.google.com" forHTTPHeaderField:@"Origin"];
     [request setValue:@"https://lens.google.com/" forHTTPHeaderField:@"Referer"];
+    [request setValue:@"SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiAo_CmBg" forHTTPHeaderField:@"Cookie"];
 
     NSMutableData *body = [NSMutableData data];
     [body appendData:[[NSString stringWithFormat:@"--%@\r\n", boundary] dataUsingEncoding:NSUTF8StringEncoding]];
@@ -151,7 +164,8 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 
     CTSLensRedirectDelegate *delegate = [CTSLensRedirectDelegate new];
     NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-    config.timeoutIntervalForRequest = 18.0;
+    config.timeoutIntervalForRequest = 12.0;
+    config.timeoutIntervalForResource = 15.0;
     NSURLSession *session = [NSURLSession sessionWithConfiguration:config delegate:delegate delegateQueue:nil];
 
     NSURLSessionDataTask *task = [session dataTaskWithRequest:request completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
@@ -166,9 +180,15 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             }
         }
 
-        if (!finalURL && data.length > 0) {
+        if (!finalURL && [response isKindOfClass:[NSHTTPURLResponse class]]) {
+            NSHTTPURLResponse *httpResp = (NSHTTPURLResponse *)response;
+            if (httpResp.statusCode >= 200 && httpResp.statusCode < 400 && response.URL && ![response.URL.path isEqualToString:@"/v3/upload"]) {
+                finalURL = response.URL;
+            }
+        }
+
+        if (!finalURL && data.length > 0 && !error) {
             html = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-            finalURL = response.URL ?: url;
         }
 
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -227,6 +247,95 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 completion(nil);
             });
         }
+    });
+}
+
++ (void)translateText:(NSString *)text targetLanguage:(NSString *)targetLang completion:(CTSTranslateCompletion)completion {
+    if (text.length == 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(nil, nil, nil);
+        });
+        return;
+    }
+
+    NSString *trimmed = text.length > 1500 ? [text substringToIndex:1500] : text;
+    NSString *encodedText = [self percentEncodeQueryValue:trimmed];
+    NSString *encodedTarget = [self percentEncodeQueryValue:targetLang.length > 0 ? targetLang : @"ru"];
+    NSString *urlString = [NSString stringWithFormat:@"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=%@&dt=t&q=%@", encodedTarget, encodedText];
+    NSURL *url = [NSURL URLWithString:urlString];
+    if (!url) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSError *err = [NSError errorWithDomain:@"CTSLensUploader" code:-2 userInfo:@{NSLocalizedDescriptionKey: @"Некорректный URL перевода"}];
+            completion(nil, nil, err);
+        });
+        return;
+    }
+
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    request.HTTPMethod = @"GET";
+    request.timeoutInterval = 12.0;
+    [request setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 16_7 like Mac OS X) AppleWebKit/605.1.15" forHTTPHeaderField:@"User-Agent"];
+
+    NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    config.timeoutIntervalForRequest = 12.0;
+    config.timeoutIntervalForResource = 15.0;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
+
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:request completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
+        if (error || data.length == 0) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(nil, nil, error ?: [NSError errorWithDomain:@"CTSLensUploader" code:-3 userInfo:@{NSLocalizedDescriptionKey: @"Пустой ответ от сервера перевода"}]);
+            });
+            return;
+        }
+
+        NSError *jsonError = nil;
+        id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
+        if (jsonError || ![root isKindOfClass:[NSArray class]]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(nil, nil, jsonError ?: [NSError errorWithDomain:@"CTSLensUploader" code:-4 userInfo:@{NSLocalizedDescriptionKey: @"Не удалось разобрать перевод"}]);
+            });
+            return;
+        }
+
+        NSArray *rootArr = (NSArray *)root;
+        NSMutableString *translated = [NSMutableString string];
+        if (rootArr.count > 0 && [rootArr[0] isKindOfClass:[NSArray class]]) {
+            for (id item in (NSArray *)rootArr[0]) {
+                if ([item isKindOfClass:[NSArray class]]) {
+                    NSArray *seg = (NSArray *)item;
+                    if (seg.count > 0 && [seg[0] isKindOfClass:[NSString class]]) {
+                        [translated appendString:(NSString *)seg[0]];
+                    }
+                }
+            }
+        }
+
+        NSString *detectedLang = nil;
+        if (rootArr.count > 2 && [rootArr[2] isKindOfClass:[NSString class]]) {
+            detectedLang = (NSString *)rootArr[2];
+        }
+
+        NSString *finalText = translated.length > 0 ? [translated copy] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(finalText, detectedLang, nil);
+        });
+    }];
+
+    [task resume];
+    [session finishTasksAndInvalidate];
+}
+
++ (void)openURLFromSpringBoard:(NSURL *)url {
+    if (!url) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIApplication *app = [UIApplication sharedApplication];
+        SEL sel = @selector(applicationOpenURL:);
+        if ([app respondsToSelector:sel]) {
+            ((void (*)(id, SEL, NSURL *))objc_msgSend)(app, sel, url);
+            return;
+        }
+        [app openURL:url options:@{} completionHandler:nil];
     });
 }
 
