@@ -16,10 +16,27 @@ typedef NS_ENUM(NSInteger, CTSSheetTab) {
     CTSSheetTabText
 };
 
+typedef NS_ENUM(NSInteger, CTSTextDragMode) {
+    CTSTextDragModeNone = 0,
+    CTSTextDragModeStartHandle,
+    CTSTextDragModeEndHandle,
+    CTSTextDragModeSweep
+};
+
 static UIColor *CTSGoogleBlue(void) { return [UIColor colorWithRed:0.26 green:0.52 blue:0.96 alpha:1.0]; }
 static UIColor *CTSGoogleRed(void) { return [UIColor colorWithRed:0.92 green:0.26 blue:0.21 alpha:1.0]; }
 static UIColor *CTSGoogleYellow(void) { return [UIColor colorWithRed:0.98 green:0.74 blue:0.02 alpha:1.0]; }
 static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0.66 blue:0.33 alpha:1.0]; }
+
+#pragma mark - Helper Control carrying URL / Text payload
+
+@interface CTSActionControl : UIControl
+@property (nonatomic, strong, nullable) NSURL *targetURL;
+@property (nonatomic, copy, nullable) NSString *payloadText;
+@end
+
+@implementation CTSActionControl
+@end
 
 #pragma mark - Selection View (Freehand Circle + Adjustable Android Corner Box)
 
@@ -294,19 +311,320 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
 
 @end
 
-#pragma mark - Helper Button carrying URL / Text payload
+#pragma mark - Android On-Screen Text Selection View (Teardrop Handles + Floating Pill)
 
-@interface CTSActionControl : UIControl
-@property (nonatomic, strong, nullable) NSURL *targetURL;
-@property (nonatomic, copy, nullable) NSString *payloadText;
+@protocol CTSTextSelectionViewDelegate <NSObject>
+- (void)textSelectionViewDidUpdateText:(NSString *)selectedText blocks:(NSArray<CTSTextBlock *> *)selectedBlocks;
+- (void)textSelectionViewDidTapCopy:(NSString *)selectedText;
+- (void)textSelectionViewDidTapTranslateBlocks:(NSArray<CTSTextBlock *> *)selectedBlocks;
 @end
 
-@implementation CTSActionControl
+@interface CTSTextSelectionView : UIView
+@property (nonatomic, weak, nullable) id<CTSTextSelectionViewDelegate> delegate;
+- (void)setTextBlocks:(NSArray<CTSTextBlock *> *)blocks preferredCount:(NSUInteger)preferredCount;
+- (void)clearBlocks;
 @end
 
-#pragma mark - Overlay View Controller (Android Visual Search Sheet + In-Place Translation)
+@implementation CTSTextSelectionView {
+    NSArray<CTSTextBlock *> *_blocks;
+    NSMutableArray<UIView *> *_highlightViews;
+    UIView *_startHandle;
+    UIView *_endHandle;
+    UIView *_actionPill;
+    UIButton *_copyBtn;
+    UIButton *_translateBtn;
+    NSInteger _startIndex;
+    NSInteger _endIndex;
+    CTSTextDragMode _dragMode;
+}
 
-@interface CTSOverlayViewController : UIViewController <CTSSelectionViewDelegate, UITextFieldDelegate, UIScrollViewDelegate>
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.16];
+        _blocks = @[];
+        _highlightViews = [NSMutableArray array];
+        _startIndex = 0;
+        _endIndex = 0;
+        _dragMode = CTSTextDragModeNone;
+
+        // Top-left Android teardrop handle
+        _startHandle = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 24.0, 24.0)];
+        _startHandle.backgroundColor = CTSGoogleBlue();
+        _startHandle.layer.cornerRadius = 12.0;
+        _startHandle.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
+        _startHandle.layer.shadowColor = [UIColor blackColor].CGColor;
+        _startHandle.layer.shadowOpacity = 0.28;
+        _startHandle.layer.shadowRadius = 4.0;
+        _startHandle.layer.shadowOffset = CGSizeMake(0, 2);
+        _startHandle.userInteractionEnabled = NO;
+        _startHandle.hidden = YES;
+        [self addSubview:_startHandle];
+
+        // Bottom-right Android teardrop handle
+        _endHandle = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 24.0, 24.0)];
+        _endHandle.backgroundColor = CTSGoogleBlue();
+        _endHandle.layer.cornerRadius = 12.0;
+        _endHandle.layer.maskedCorners = kCALayerMaxXMinYCorner | kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
+        _endHandle.layer.shadowColor = [UIColor blackColor].CGColor;
+        _endHandle.layer.shadowOpacity = 0.28;
+        _endHandle.layer.shadowRadius = 4.0;
+        _endHandle.layer.shadowOffset = CGSizeMake(0, 2);
+        _endHandle.userInteractionEnabled = NO;
+        _endHandle.hidden = YES;
+        [self addSubview:_endHandle];
+
+        // Floating white pill: [ Копировать   Перевод ]
+        _actionPill = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 214.0, 42.0)];
+        _actionPill.backgroundColor = [UIColor whiteColor];
+        _actionPill.layer.cornerRadius = 21.0;
+        _actionPill.layer.shadowColor = [UIColor blackColor].CGColor;
+        _actionPill.layer.shadowOpacity = 0.22;
+        _actionPill.layer.shadowRadius = 10.0;
+        _actionPill.layer.shadowOffset = CGSizeMake(0, 4);
+        _actionPill.hidden = YES;
+
+        _copyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        _copyBtn.frame = CGRectMake(6.0, 0, 108.0, 42.0);
+        [_copyBtn setTitle:@"Копировать" forState:UIControlStateNormal];
+        [_copyBtn setTitleColor:[UIColor colorWithRed:0.12 green:0.13 blue:0.16 alpha:1.0] forState:UIControlStateNormal];
+        _copyBtn.titleLabel.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightMedium];
+        [_copyBtn addTarget:self action:@selector(handleCopyTap) forControlEvents:UIControlEventTouchUpInside];
+        [_actionPill addSubview:_copyBtn];
+
+        UIView *sep = [[UIView alloc] initWithFrame:CGRectMake(116.0, 11.0, 1.0, 20.0)];
+        sep.backgroundColor = [UIColor colorWithWhite:0.88 alpha:1.0];
+        [_actionPill addSubview:sep];
+
+        _translateBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        _translateBtn.frame = CGRectMake(118.0, 0, 90.0, 42.0);
+        [_translateBtn setTitle:@"Перевод" forState:UIControlStateNormal];
+        [_translateBtn setTitleColor:[UIColor colorWithRed:0.12 green:0.13 blue:0.16 alpha:1.0] forState:UIControlStateNormal];
+        _translateBtn.titleLabel.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightMedium];
+        [_translateBtn addTarget:self action:@selector(handleTranslateTap) forControlEvents:UIControlEventTouchUpInside];
+        [_actionPill addSubview:_translateBtn];
+
+        [self addSubview:_actionPill];
+    }
+    return self;
+}
+
+- (void)clearBlocks {
+    for (UIView *v in _highlightViews) {
+        [v removeFromSuperview];
+    }
+    [_highlightViews removeAllObjects];
+    _blocks = @[];
+    _startHandle.hidden = YES;
+    _endHandle.hidden = YES;
+    _actionPill.hidden = YES;
+}
+
+- (void)setTextBlocks:(NSArray<CTSTextBlock *> *)blocks preferredCount:(NSUInteger)preferredCount {
+    [self clearBlocks];
+    _blocks = [blocks copy];
+    if (_blocks.count == 0) {
+        return;
+    }
+
+    for (CTSTextBlock *b in _blocks) {
+        CGRect f = CGRectInset(b.viewFrame, -3.0, -2.0);
+        UIView *hv = [[UIView alloc] initWithFrame:f];
+        hv.layer.cornerRadius = 5.0;
+        hv.userInteractionEnabled = NO;
+        [self insertSubview:hv belowSubview:_startHandle];
+        [_highlightViews addObject:hv];
+    }
+
+    // Select a nice initial paragraph/range near the top-middle of detected text
+    _startIndex = 0;
+    NSUInteger maxInitial = preferredCount > 0 ? preferredCount : MIN((NSUInteger)4, _blocks.count);
+    _endIndex = (NSInteger)MIN(_blocks.count - 1, maxInitial - 1);
+
+    [self updateSelectionVisuals];
+    [self notifySelectionChanged];
+}
+
+- (NSArray<CTSTextBlock *> *)selectedBlocks {
+    if (_blocks.count == 0) return @[];
+    NSInteger lo = MAX(0, MIN(_startIndex, _endIndex));
+    NSInteger hi = MIN((NSInteger)_blocks.count - 1, MAX(_startIndex, _endIndex));
+    return [_blocks subarrayWithRange:NSMakeRange((NSUInteger)lo, (NSUInteger)(hi - lo + 1))];
+}
+
+- (NSString *)selectedText {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (CTSTextBlock *b in [self selectedBlocks]) {
+        [lines addObject:b.text];
+    }
+    return [lines componentsJoinedByString:@"\n"];
+}
+
+- (void)updateSelectionVisuals {
+    if (_blocks.count == 0) {
+        _startHandle.hidden = YES;
+        _endHandle.hidden = YES;
+        _actionPill.hidden = YES;
+        return;
+    }
+
+    NSInteger lo = MAX(0, MIN(_startIndex, _endIndex));
+    NSInteger hi = MIN((NSInteger)_blocks.count - 1, MAX(_startIndex, _endIndex));
+
+    for (NSInteger i = 0; i < (NSInteger)_highlightViews.count; i++) {
+        UIView *hv = _highlightViews[(NSUInteger)i];
+        BOOL selected = (i >= lo && i <= hi);
+        if (selected) {
+            hv.backgroundColor = [CTSGoogleBlue() colorWithAlphaComponent:0.32];
+            hv.layer.borderColor = [CTSGoogleBlue() colorWithAlphaComponent:0.45].CGColor;
+            hv.layer.borderWidth = 0.8;
+        } else {
+            hv.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+            hv.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.20].CGColor;
+            hv.layer.borderWidth = 0.8;
+        }
+    }
+
+    CGRect firstFrame = CGRectInset(_blocks[(NSUInteger)lo].viewFrame, -3.0, -2.0);
+    CGRect lastFrame = CGRectInset(_blocks[(NSUInteger)hi].viewFrame, -3.0, -2.0);
+
+    _startHandle.frame = CGRectMake(CGRectGetMinX(firstFrame) - 22.0, CGRectGetMinY(firstFrame) - 2.0, 24.0, 24.0);
+    _endHandle.frame = CGRectMake(CGRectGetMaxX(lastFrame) - 2.0, CGRectGetMaxY(lastFrame) - 2.0, 24.0, 24.0);
+    _startHandle.hidden = NO;
+    _endHandle.hidden = NO;
+
+    CGFloat pillW = _actionPill.bounds.size.width;
+    CGFloat pillH = _actionPill.bounds.size.height;
+    CGFloat centerX = (CGRectGetMinX(firstFrame) + CGRectGetMaxX(firstFrame)) * 0.5;
+    CGFloat pillX = MAX(12.0, MIN(self.bounds.size.width - pillW - 12.0, centerX - pillW * 0.5));
+    CGFloat pillY = CGRectGetMinY(firstFrame) - pillH - 12.0;
+    if (pillY < 96.0) {
+        pillY = CGRectGetMaxY(lastFrame) + 14.0;
+    }
+    pillY = MAX(96.0, MIN(self.bounds.size.height - 140.0, pillY));
+
+    _actionPill.frame = CGRectMake(pillX, pillY, pillW, pillH);
+    _actionPill.hidden = NO;
+
+    [self bringSubviewToFront:_startHandle];
+    [self bringSubviewToFront:_endHandle];
+    [self bringSubviewToFront:_actionPill];
+}
+
+- (NSInteger)nearestBlockIndexToPoint:(CGPoint)pt {
+    if (_blocks.count == 0) return -1;
+    NSInteger best = 0;
+    CGFloat bestDist = CGFLOAT_MAX;
+    for (NSInteger i = 0; i < (NSInteger)_blocks.count; i++) {
+        CGRect r = CGRectInset(_blocks[(NSUInteger)i].viewFrame, -8.0, -8.0);
+        if (CGRectContainsPoint(r, pt)) {
+            return i;
+        }
+        CGFloat dx = MAX(0, MAX(CGRectGetMinX(r) - pt.x, pt.x - CGRectGetMaxX(r)));
+        CGFloat dy = MAX(0, MAX(CGRectGetMinY(r) - pt.y, pt.y - CGRectGetMaxY(r)));
+        CGFloat dist = hypot(dx, dy);
+        if (dist < bestDist) {
+            bestDist = dist;
+            best = i;
+        }
+    }
+    return best;
+}
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_blocks.count == 0) return;
+    UITouch *touch = touches.anyObject;
+    if (!touch) return;
+    CGPoint pt = [touch locationInView:self];
+
+    CGRect startHit = CGRectInset(_startHandle.frame, -18.0, -18.0);
+    CGRect endHit = CGRectInset(_endHandle.frame, -18.0, -18.0);
+
+    if (CGRectContainsPoint(startHit, pt)) {
+        _dragMode = CTSTextDragModeStartHandle;
+        return;
+    }
+    if (CGRectContainsPoint(endHit, pt)) {
+        _dragMode = CTSTextDragModeEndHandle;
+        return;
+    }
+
+    NSInteger idx = [self nearestBlockIndexToPoint:pt];
+    if (idx >= 0) {
+        _dragMode = CTSTextDragModeSweep;
+        _startIndex = idx;
+        _endIndex = idx;
+        [self updateSelectionVisuals];
+        UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [haptic impactOccurred];
+    }
+}
+
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_dragMode == CTSTextDragModeNone || _blocks.count == 0) return;
+    UITouch *touch = touches.anyObject;
+    if (!touch) return;
+    CGPoint pt = [touch locationInView:self];
+    NSInteger idx = [self nearestBlockIndexToPoint:pt];
+    if (idx < 0) return;
+
+    NSInteger oldStart = _startIndex;
+    NSInteger oldEnd = _endIndex;
+    if (_dragMode == CTSTextDragModeStartHandle) {
+        _startIndex = idx;
+    } else {
+        _endIndex = idx;
+    }
+
+    if (_startIndex != oldStart || _endIndex != oldEnd) {
+        [self updateSelectionVisuals];
+        UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [haptic impactOccurred];
+    }
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_dragMode != CTSTextDragModeNone) {
+        _dragMode = CTSTextDragModeNone;
+        // Keep normalized order after dragging past the other handle
+        NSInteger lo = MIN(_startIndex, _endIndex);
+        NSInteger hi = MAX(_startIndex, _endIndex);
+        _startIndex = lo;
+        _endIndex = hi;
+        [self updateSelectionVisuals];
+        [self notifySelectionChanged];
+    }
+}
+
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    _dragMode = CTSTextDragModeNone;
+}
+
+- (void)notifySelectionChanged {
+    [self.delegate textSelectionViewDidUpdateText:[self selectedText] blocks:[self selectedBlocks]];
+}
+
+- (void)handleCopyTap {
+    NSString *text = [self selectedText];
+    if (text.length == 0) return;
+    [_copyBtn setTitle:@"Скопировано" forState:UIControlStateNormal];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self->_copyBtn setTitle:@"Копировать" forState:UIControlStateNormal];
+    });
+    [self.delegate textSelectionViewDidTapCopy:text];
+}
+
+- (void)handleTranslateTap {
+    NSArray<CTSTextBlock *> *sel = [self selectedBlocks];
+    if (sel.count == 0) return;
+    [self.delegate textSelectionViewDidTapTranslateBlocks:sel];
+}
+
+@end
+
+#pragma mark - Overlay View Controller
+
+@interface CTSOverlayViewController : UIViewController <CTSSelectionViewDelegate, CTSTextSelectionViewDelegate, UITextFieldDelegate, UIScrollViewDelegate>
 @property (nonatomic, strong) UIImage *capturedImage;
 @property (nonatomic, copy) void (^onDismiss)(void);
 @end
@@ -315,6 +633,7 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     UIImageView *_screenshotView;
     UIView *_translationOverlayView;
     CTSSelectionView *_selectionView;
+    CTSTextSelectionView *_textSelectionView;
     CAGradientLayer *_glowLayer;
     CAShapeLayer *_glowMaskLayer;
 
@@ -326,7 +645,7 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     // Default floating action bar
     UIView *_bottomBar;
 
-    // Android Translation Pill (shown in Translate mode)
+    // Android Translation Pill
     UIView *_translationPill;
     UILabel *_detectedLangLabel;
     UIButton *_translateToggleOffButton;
@@ -346,14 +665,20 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     CTSVisualSearchResult *_searchResult;
     NSArray<CTSTextBlock *> *_lastOCRBlocks;
     NSString *_lastOCRText;
+    NSString *_selectedTextPreview;
+    NSString *_selectedOverviewTitle;
+    NSString *_selectedOverviewText;
+    BOOL _isLoadingSelectedOverview;
     CTSSheetTab _activeTab;
     BOOL _sheetVisible;
     BOOL _translationActive;
+    BOOL _textModeActive;
     BOOL _isLoadingSearch;
     BOOL _searchErrorOccurred;
     CGFloat _sheetStartTop;
     NSUInteger _requestGeneration;
     NSUInteger _translateGeneration;
+    NSUInteger _overviewGeneration;
 }
 
 - (BOOL)prefersStatusBarHidden {
@@ -375,30 +700,37 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     _screenshotView.image = self.capturedImage;
     [self.view addSubview:_screenshotView];
 
-    // 2. Selection & mask overlay
+    // 2. Circle/Tap selection overlay
     _selectionView = [[CTSSelectionView alloc] initWithFrame:self.view.bounds];
     _selectionView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _selectionView.delegate = self;
     [self.view addSubview:_selectionView];
 
-    // 3. In-place screen translation overlay (sits over screenshot when Translate is active)
+    // 3. Android on-screen text selection overlay (hidden until Text mode)
+    _textSelectionView = [[CTSTextSelectionView alloc] initWithFrame:self.view.bounds];
+    _textSelectionView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _textSelectionView.delegate = self;
+    _textSelectionView.hidden = YES;
+    [self.view addSubview:_textSelectionView];
+
+    // 4. In-place screen translation overlay
     _translationOverlayView = [[UIView alloc] initWithFrame:self.view.bounds];
     _translationOverlayView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _translationOverlayView.backgroundColor = [UIColor clearColor];
     _translationOverlayView.hidden = YES;
     [self.view addSubview:_translationOverlayView];
 
-    // 4. Rainbow Google edge glow
+    // 5. Rainbow Google edge glow
     [self setupEdgeGlow];
 
-    // 5. Top close button, Google label & hint pill
+    // 6. Top close button, Google label & hint pill
     [self setupTopControls];
 
-    // 6. Floating bottom bar & Android translation pill
+    // 7. Floating bottom bar & Android translation pill
     [self setupBottomBar];
     [self setupTranslationPill];
 
-    // 7. White Android-style visual search bottom sheet
+    // 8. White Android-style visual search bottom sheet
     [self setupBottomSheet];
 
     self.view.alpha = 0.0;
@@ -511,8 +843,8 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     stack.spacing = 8.0;
 
     UIButton *searchBtn = [self makePillActionButtonWithTitle:@"Поиск" symbol:@"magnifyingglass" action:@selector(handleSearchFullOrSelected)];
-    UIButton *ocrBtn = [self makePillActionButtonWithTitle:@"Текст" symbol:@"doc.text.viewfinder" action:@selector(handleOpenTextTab)];
-    UIButton *translateBtn = [self makePillActionButtonWithTitle:@"Перевод" symbol:@"character.bubble" action:@selector(handleActivateInPlaceTranslation)];
+    UIButton *ocrBtn = [self makePillActionButtonWithTitle:@"Текст" symbol:@"doc.text.viewfinder" action:@selector(handleActivateTextSelectionMode)];
+    UIButton *translateBtn = [self makePillActionButtonWithTitle:@"Перевод" symbol:@"character.bubble" action:@selector(handleActivateFullScreenTranslation)];
 
     [stack addArrangedSubview:searchBtn];
     [stack addArrangedSubview:ocrBtn];
@@ -537,7 +869,6 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     _translationPill.layer.shadowOffset = CGSizeMake(0, 4);
     _translationPill.hidden = YES;
 
-    // Source language chip (left)
     UIView *srcChip = [[UIView alloc] initWithFrame:CGRectMake(8.0, 8.0, (pillW - 96.0) * 0.5, 40.0)];
     srcChip.backgroundColor = [UIColor colorWithRed:0.93 green:0.95 blue:0.99 alpha:1.0];
     srcChip.layer.cornerRadius = 20.0;
@@ -551,7 +882,6 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     [srcChip addSubview:_detectedLangLabel];
     [_translationPill addSubview:srcChip];
 
-    // Arrow
     UILabel *arrow = [[UILabel alloc] initWithFrame:CGRectMake(CGRectGetMaxX(srcChip.frame), 8.0, 26.0, 40.0)];
     arrow.text = @"→";
     arrow.textColor = [UIColor colorWithRed:0.35 green:0.37 blue:0.42 alpha:1.0];
@@ -559,7 +889,6 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     arrow.textAlignment = NSTextAlignmentCenter;
     [_translationPill addSubview:arrow];
 
-    // Target language chip (русский)
     UIView *dstChip = [[UIView alloc] initWithFrame:CGRectMake(CGRectGetMaxX(arrow.frame), 8.0, (pillW - 96.0) * 0.5, 40.0)];
     dstChip.backgroundColor = [UIColor colorWithRed:0.91 green:0.94 blue:0.99 alpha:1.0];
     dstChip.layer.cornerRadius = 20.0;
@@ -571,7 +900,6 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     [dstChip addSubview:dstLbl];
     [_translationPill addSubview:dstChip];
 
-    // Circular blue toggle-off button (文A)
     _translateToggleOffButton = [UIButton buttonWithType:UIButtonTypeSystem];
     _translateToggleOffButton.frame = CGRectMake(pillW - 50.0, 6.0, 44.0, 44.0);
     _translateToggleOffButton.backgroundColor = [UIColor colorWithRed:0.04 green:0.34 blue:0.82 alpha:1.0];
@@ -595,7 +923,6 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     _sheetView.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
     _sheetView.clipsToBounds = YES;
 
-    // Header (grabber + search pill + tabs) with drag gesture
     UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, w, 118.0)];
     header.backgroundColor = [UIColor whiteColor];
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleSheetPan:)];
@@ -606,7 +933,6 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     grabber.layer.cornerRadius = 2.0;
     [header addSubview:grabber];
 
-    // Android search pill: [ G ] [ mini thumb ] "Спросите об этом изображении"
     UIView *searchPill = [[UIView alloc] initWithFrame:CGRectMake(14.0, 22.0, w - 28.0, 46.0)];
     searchPill.backgroundColor = [UIColor colorWithRed:0.945 green:0.953 blue:0.961 alpha:1.0];
     searchPill.layer.cornerRadius = 23.0;
@@ -635,7 +961,6 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     [searchPill addSubview:_searchField];
     [header addSubview:searchPill];
 
-    // Tabs: Все | Точные совпадения | Текст
     NSArray<NSString *> *titles = @[@"Все", @"Точные совпадения", @"Текст"];
     NSMutableArray<UIButton *> *btns = [NSMutableArray array];
     CGFloat x = 16.0;
@@ -666,7 +991,6 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
 
     [_sheetView addSubview:header];
 
-    // Scrollable native results body
     _contentScrollView = [[UIScrollView alloc] initWithFrame:CGRectMake(0.0, 118.0, w, _sheetView.bounds.size.height - 118.0)];
     _contentScrollView.backgroundColor = [UIColor whiteColor];
     _contentScrollView.alwaysBounceVertical = YES;
@@ -698,12 +1022,12 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
 
 #pragma mark - Sheet Animations & Tabs
 
-- (void)showBottomSheetHalf {
+- (void)showBottomSheetAtRatio:(CGFloat)topRatio {
     _sheetVisible = YES;
     CGFloat h = self.view.bounds.size.height;
     [UIView animateWithDuration:0.30 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.35 options:UIViewAnimationOptionCurveEaseOut animations:^{
         CGRect f = self->_sheetView.frame;
-        f.origin.y = h * 0.48;
+        f.origin.y = h * topRatio;
         self->_sheetView.frame = f;
         self->_bottomBar.alpha = 0.0;
         self->_translationPill.alpha = 0.0;
@@ -720,7 +1044,7 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
         self->_sheetView.frame = f;
         if (self->_translationActive) {
             self->_translationPill.alpha = 1.0;
-        } else {
+        } else if (!self->_textModeActive) {
             self->_bottomBar.alpha = 1.0;
         }
     }];
@@ -742,12 +1066,20 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
         CGFloat currentY = _sheetView.frame.origin.y;
         CGFloat velY = [pan velocityInView:self.view].y;
 
-        if (velY > 650.0 || currentY > h * 0.72) {
+        if (velY > 650.0 || currentY > h * 0.78) {
             [self hideBottomSheet];
             return;
         }
 
-        CGFloat targetY = (velY < -450.0 || currentY < h * 0.30) ? (h * 0.12) : (h * 0.48);
+        CGFloat targetY;
+        if (velY < -450.0 || currentY < h * 0.30) {
+            targetY = h * 0.12;
+        } else if (_textModeActive && currentY > h * 0.56) {
+            targetY = h * 0.64;
+        } else {
+            targetY = h * 0.48;
+        }
+
         [UIView animateWithDuration:0.26 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.3 options:UIViewAnimationOptionCurveEaseOut animations:^{
             CGRect f = self->_sheetView.frame;
             f.origin.y = targetY;
@@ -757,7 +1089,15 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
 }
 
 - (void)handleTabTap:(UIButton *)sender {
-    _activeTab = (CTSSheetTab)sender.tag;
+    CTSSheetTab target = (CTSSheetTab)sender.tag;
+    if (target == CTSSheetTabText) {
+        [self handleActivateTextSelectionMode];
+        return;
+    }
+    if (_textModeActive) {
+        [self exitTextSelectionMode];
+    }
+    _activeTab = target;
     [self updateTabStylesAnimated:YES];
     [self renderActiveTab];
 }
@@ -788,6 +1128,9 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     if (_translationActive) {
         [self handleExitInPlaceTranslation];
     }
+    if (_textModeActive) {
+        [self exitTextSelectionMode];
+    }
     if (_sheetVisible) {
         [self hideBottomSheet];
     }
@@ -808,7 +1151,7 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     [self performVisualSearchWithImage:cropped];
 }
 
-#pragma mark - Visual Search (Native In-Sheet Results, Zero Auto-Redirect)
+#pragma mark - Visual Search (Native In-Sheet Results + AI Overview)
 
 - (UIImage *)activeTargetImage {
     if (_lastCroppedImage) return _lastCroppedImage;
@@ -823,6 +1166,9 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     if (_translationActive) {
         [self handleExitInPlaceTranslation];
     }
+    if (_textModeActive) {
+        [self exitTextSelectionMode];
+    }
     UIImage *target = [self activeTargetImage];
     if (target) {
         [self performVisualSearchWithImage:target];
@@ -836,15 +1182,16 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     _isLoadingSearch = YES;
     _searchErrorOccurred = NO;
     _searchResult = nil;
+    _searchField.text = @"";
     _sheetThumbView.image = image;
     _activeTab = CTSSheetTabAll;
     [self updateTabStylesAnimated:NO];
     [self renderActiveTab];
-    [self showBottomSheetHalf];
+    [self showBottomSheetAtRatio:0.48];
 
     __weak typeof(self) weakSelf = self;
 
-    // Parallel offline Vision OCR for the Text tab
+    // Parallel offline Vision OCR so Text tab is ready instantly
     CGRect roi = _selectionView.hasSelection ? _selectionView.selectionRect : CGRectZero;
     [CTSLensUploader recognizeTextBlocksInImage:self.capturedImage viewBounds:self.view.bounds regionOfInterest:roi completion:^(NSArray<CTSTextBlock *> *blocks) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -855,12 +1202,9 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
             [lines addObject:b.text];
         }
         strongSelf->_lastOCRText = lines.count > 0 ? [lines componentsJoinedByString:@"\n"] : nil;
-        if (strongSelf->_activeTab == CTSSheetTabText) {
-            [strongSelf renderActiveTab];
-        }
     }];
 
-    // Yandex CBIR upload + JSON result parsing (no auto Safari open!)
+    // Yandex CBIR + AI Overview enrichment
     [CTSLensUploader searchVisualMatchesForImage:image completion:^(CTSVisualSearchResult * _Nullable result, NSError * _Nullable error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf || strongSelf->_requestGeneration != gen) return;
@@ -876,13 +1220,125 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     }];
 }
 
-#pragma mark - In-Place Screen Translation (Android Screenshot #2 Style)
+#pragma mark - Android On-Screen Text Selection Mode (Screenshot Style)
 
-- (void)handleActivateInPlaceTranslation {
+- (void)handleActivateTextSelectionMode {
+    if (_translationActive) {
+        [self handleExitInPlaceTranslation];
+    }
+
+    _textModeActive = YES;
+    _selectionView.hidden = YES;
+    _topHintPill.alpha = 0.0;
+    _brandLabel.alpha = 1.0;
+    _bottomBar.alpha = 0.0;
+    _sheetThumbView.image = [self activeTargetImage];
+    _activeTab = CTSSheetTabText;
+    [self updateTabStylesAnimated:NO];
+    _textSelectionView.hidden = NO;
+
+    [self showBottomSheetAtRatio:0.64];
+
+    if (_lastOCRBlocks.count > 0) {
+        [_textSelectionView setTextBlocks:_lastOCRBlocks preferredCount:MIN((NSUInteger)4, _lastOCRBlocks.count)];
+        return;
+    }
+
+    _selectedOverviewTitle = nil;
+    _selectedOverviewText = nil;
+    _isLoadingSelectedOverview = YES;
+    [self renderActiveTab];
+
+    CGRect roi = _selectionView.hasSelection ? _selectionView.selectionRect : CGRectZero;
+    __weak typeof(self) weakSelf = self;
+    [CTSLensUploader recognizeTextBlocksInImage:self.capturedImage viewBounds:self.view.bounds regionOfInterest:roi completion:^(NSArray<CTSTextBlock *> *blocks) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf->_textModeActive) return;
+
+        strongSelf->_lastOCRBlocks = blocks;
+        NSMutableArray<NSString *> *lines = [NSMutableArray array];
+        for (CTSTextBlock *b in blocks) {
+            [lines addObject:b.text];
+        }
+        strongSelf->_lastOCRText = lines.count > 0 ? [lines componentsJoinedByString:@"\n"] : nil;
+
+        if (blocks.count == 0) {
+            strongSelf->_isLoadingSelectedOverview = NO;
+            strongSelf->_selectedOverviewText = @"На экране не найден текст для выделения.";
+            [strongSelf renderActiveTab];
+            return;
+        }
+
+        [strongSelf->_textSelectionView setTextBlocks:blocks preferredCount:MIN((NSUInteger)4, blocks.count)];
+    }];
+}
+
+- (void)exitTextSelectionMode {
+    _textModeActive = NO;
+    _overviewGeneration++;
+    _textSelectionView.hidden = YES;
+    [_textSelectionView clearBlocks];
+    _selectionView.hidden = NO;
+    _bottomBar.alpha = 1.0;
+}
+
+#pragma mark - CTSTextSelectionViewDelegate
+
+- (void)textSelectionViewDidUpdateText:(NSString *)selectedText blocks:(NSArray<CTSTextBlock *> *)selectedBlocks {
+    _selectedTextPreview = selectedText;
+    NSString *singleLine = [selectedText stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+    _searchField.text = singleLine;
+
+    _overviewGeneration++;
+    NSUInteger gen = _overviewGeneration;
+    _isLoadingSelectedOverview = YES;
+    _selectedOverviewTitle = nil;
+    _selectedOverviewText = nil;
+    [self renderActiveTab];
+
+    __weak typeof(self) weakSelf = self;
+    [CTSLensUploader fetchOverviewForQuery:singleLine completion:^(NSString * _Nullable title, NSString * _Nullable summary) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_overviewGeneration != gen) return;
+
+        strongSelf->_isLoadingSelectedOverview = NO;
+        if (summary.length > 0) {
+            strongSelf->_selectedOverviewTitle = title;
+            strongSelf->_selectedOverviewText = summary;
+        } else {
+            NSString *preview = singleLine.length > 140 ? [[singleLine substringToIndex:140] stringByAppendingString:@"..."] : singleLine;
+            strongSelf->_selectedOverviewTitle = @"Выделенный фрагмент";
+            strongSelf->_selectedOverviewText = [NSString stringWithFormat:@"«%@»\n\nНажмите «Копировать» или «Перевод» прямо над текстом, либо нажмите Поиск на клавиатуре в строке Google выше.", preview];
+        }
+        if (strongSelf->_activeTab == CTSSheetTabText) {
+            [strongSelf renderActiveTab];
+        }
+    }];
+}
+
+- (void)textSelectionViewDidTapCopy:(NSString *)selectedText {
+    [UIPasteboard generalPasteboard].string = selectedText;
+    UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+    [haptic impactOccurred];
+}
+
+- (void)textSelectionViewDidTapTranslateBlocks:(NSArray<CTSTextBlock *> *)selectedBlocks {
+    [self exitTextSelectionMode];
+    [self hideBottomSheet];
+    [self startInPlaceTranslationForBlocks:selectedBlocks];
+}
+
+#pragma mark - In-Place Screen Translation (3-Tier POST Engine)
+
+- (void)handleActivateFullScreenTranslation {
+    if (_textModeActive) {
+        [self exitTextSelectionMode];
+    }
     if (_sheetVisible) {
         [self hideBottomSheet];
     }
 
+    CGRect roi = _selectionView.hasSelection ? _selectionView.selectionRect : CGRectZero;
     _translateGeneration++;
     NSUInteger gen = _translateGeneration;
 
@@ -890,13 +1346,11 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     _topHintPill.alpha = 0.0;
     _brandLabel.alpha = 1.0;
 
-    // Clear old translated patches
     for (UIView *sub in _translationOverlayView.subviews) {
         [sub removeFromSuperview];
     }
     _translationOverlayView.hidden = NO;
 
-    // Full vibrant rainbow edge glow like Android Translate mode
     [_glowLayer removeAnimationForKey:@"ctsGlowPulse"];
     _glowLayer.opacity = 0.95;
 
@@ -905,9 +1359,7 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     _translationPill.hidden = NO;
     _translationPill.alpha = 1.0;
 
-    CGRect roi = _selectionView.hasSelection ? _selectionView.selectionRect : CGRectZero;
     __weak typeof(self) weakSelf = self;
-
     [CTSLensUploader recognizeTextBlocksInImage:self.capturedImage
                                      viewBounds:self.view.bounds
                                regionOfInterest:roi
@@ -920,25 +1372,54 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
             strongSelf->_detectedLangLabel.text = @"текст не найден";
             return;
         }
+        [strongSelf performBatchTranslationForBlocks:blocks generation:gen];
+    }];
+}
 
-        NSMutableArray<NSString *> *lines = [NSMutableArray arrayWithCapacity:blocks.count];
-        for (CTSTextBlock *b in blocks) {
-            [lines addObject:b.text];
+- (void)startInPlaceTranslationForBlocks:(NSArray<CTSTextBlock *> *)blocks {
+    _translateGeneration++;
+    NSUInteger gen = _translateGeneration;
+
+    _translationActive = YES;
+    _topHintPill.alpha = 0.0;
+    _brandLabel.alpha = 1.0;
+
+    for (UIView *sub in _translationOverlayView.subviews) {
+        [sub removeFromSuperview];
+    }
+    _translationOverlayView.hidden = NO;
+
+    [_glowLayer removeAnimationForKey:@"ctsGlowPulse"];
+    _glowLayer.opacity = 0.95;
+
+    _detectedLangLabel.text = @"перевожу...";
+    _bottomBar.alpha = 0.0;
+    _translationPill.hidden = NO;
+    _translationPill.alpha = 1.0;
+
+    [self performBatchTranslationForBlocks:blocks generation:gen];
+}
+
+- (void)performBatchTranslationForBlocks:(NSArray<CTSTextBlock *> *)blocks generation:(NSUInteger)gen {
+    NSMutableArray<NSString *> *lines = [NSMutableArray arrayWithCapacity:blocks.count];
+    for (CTSTextBlock *b in blocks) {
+        [lines addObject:b.text];
+    }
+    _lastOCRText = [lines componentsJoinedByString:@"\n"];
+
+    __weak typeof(self) weakSelf = self;
+    [CTSLensUploader translateLines:lines targetLanguage:@"ru" completion:^(NSArray<NSString *> * _Nullable translatedLines, NSString * _Nullable detectedLangCode, NSError * _Nullable error) {
+        __strong typeof(weakSelf) inner = weakSelf;
+        if (!inner || inner->_translateGeneration != gen || !inner->_translationActive) return;
+
+        if (error || !translatedLines) {
+            NSInteger code = error ? error.code : 0;
+            inner->_detectedLangLabel.text = [NSString stringWithFormat:@"ошибка (%ld)", (long)code];
+            return;
         }
-        strongSelf->_lastOCRText = [lines componentsJoinedByString:@"\n"];
 
-        [CTSLensUploader translateLines:lines targetLanguage:@"ru" completion:^(NSArray<NSString *> * _Nullable translatedLines, NSString * _Nullable detectedLangCode, NSError * _Nullable error) {
-            __strong typeof(weakSelf) inner = weakSelf;
-            if (!inner || inner->_translateGeneration != gen || !inner->_translationActive) return;
-
-            if (error || !translatedLines) {
-                inner->_detectedLangLabel.text = @"ошибка сети";
-                return;
-            }
-
-            inner->_detectedLangLabel.text = [CTSLensUploader russianNameForLanguageCode:detectedLangCode];
-            [inner renderTranslatedOverlaysForBlocks:blocks translatedLines:translatedLines];
-        }];
+        inner->_detectedLangLabel.text = [CTSLensUploader russianNameForLanguageCode:detectedLangCode];
+        [inner renderTranslatedOverlaysForBlocks:blocks translatedLines:translatedLines];
     }];
 }
 
@@ -954,7 +1435,6 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
         if (tr.length == 0) continue;
 
         CGRect f = CGRectInset(block.viewFrame, -3.0, -2.0);
-        // Clamp within screen bounds
         f = CGRectIntersection(f, CGRectInset(self.view.bounds, 2.0, 2.0));
         if (CGRectIsEmpty(f)) continue;
 
@@ -996,49 +1476,67 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     _glowLayer.opacity = 0.30;
 }
 
-- (void)handleOpenTextTab {
-    if (_translationActive) {
-        [self handleExitInPlaceTranslation];
-    }
-    UIImage *target = [self activeTargetImage];
-    if (!target) return;
-
-    _sheetThumbView.image = target;
-    _activeTab = CTSSheetTabText;
-    [self updateTabStylesAnimated:NO];
-    [self showBottomSheetHalf];
-
-    if (_lastOCRText.length == 0) {
-        _requestGeneration++;
-        NSUInteger gen = _requestGeneration;
-        _isLoadingSearch = YES;
-        [self renderActiveTab];
-
-        CGRect roi = _selectionView.hasSelection ? _selectionView.selectionRect : CGRectZero;
-        __weak typeof(self) weakSelf = self;
-        [CTSLensUploader recognizeTextBlocksInImage:self.capturedImage viewBounds:self.view.bounds regionOfInterest:roi completion:^(NSArray<CTSTextBlock *> *blocks) {
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf || strongSelf->_requestGeneration != gen) return;
-            strongSelf->_isLoadingSearch = NO;
-            strongSelf->_lastOCRBlocks = blocks;
-            NSMutableArray<NSString *> *lines = [NSMutableArray array];
-            for (CTSTextBlock *b in blocks) {
-                [lines addObject:b.text];
-            }
-            strongSelf->_lastOCRText = lines.count > 0 ? [lines componentsJoinedByString:@"\n"] : nil;
-            [strongSelf renderActiveTab];
-        }];
-    } else {
-        [self renderActiveTab];
-    }
-}
-
-#pragma mark - Native Sheet Rendering
+#pragma mark - Native Sheet Rendering (including «✦ Обзор от ИИ» card)
 
 - (void)clearContentContainer {
     for (UIView *sub in _contentContainerView.subviews) {
         [sub removeFromSuperview];
     }
+}
+
+- (CGFloat)addAIOverviewCardWithTitle:(nullable NSString *)title text:(NSString *)summary atY:(CGFloat)y width:(CGFloat)w {
+    CGFloat padX = 14.0;
+    CGFloat cardW = w - padX * 2.0;
+
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(padX, y, cardW, 10.0)];
+    card.backgroundColor = [UIColor whiteColor];
+
+    // Header row: sparkle icon + "Обзор от ИИ"
+    UIImageSymbolConfiguration *spCfg = [UIImageSymbolConfiguration configurationWithPointSize:14.0 weight:UIImageSymbolWeightSemibold];
+    UIImageView *sparkle = [[UIImageView alloc] initWithFrame:CGRectMake(0, 1.0, 18.0, 18.0)];
+    sparkle.image = [UIImage systemImageNamed:@"sparkles" withConfiguration:spCfg];
+    sparkle.tintColor = CTSGoogleBlue();
+    sparkle.contentMode = UIViewContentModeScaleAspectFit;
+    [card addSubview:sparkle];
+
+    UILabel *hdr = [[UILabel alloc] initWithFrame:CGRectMake(23.0, 0, cardW - 24.0, 20.0)];
+    hdr.text = @"Обзор от ИИ";
+    hdr.textColor = [UIColor colorWithRed:0.30 green:0.33 blue:0.38 alpha:1.0];
+    hdr.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
+    [card addSubview:hdr];
+
+    CGFloat innerY = 26.0;
+    if (title.length > 0 && ![title isEqualToString:@"Выделенный фрагмент"]) {
+        UILabel *tLbl = [[UILabel alloc] initWithFrame:CGRectMake(0, innerY, cardW, 20.0)];
+        tLbl.text = title;
+        tLbl.textColor = [UIColor colorWithRed:0.10 green:0.11 blue:0.14 alpha:1.0];
+        tLbl.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightBold];
+        [card addSubview:tLbl];
+        innerY += 23.0;
+    }
+
+    UIFont *bodyFont = [UIFont systemFontOfSize:14.5 weight:UIFontWeightRegular];
+    CGSize bound = [summary boundingRectWithSize:CGSizeMake(cardW, 400.0)
+                                         options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
+                                      attributes:@{NSFontAttributeName: bodyFont}
+                                         context:nil].size;
+    CGFloat bodyH = ceil(bound.height) + 4.0;
+    UILabel *bodyLbl = [[UILabel alloc] initWithFrame:CGRectMake(0, innerY, cardW, bodyH)];
+    bodyLbl.text = summary;
+    bodyLbl.textColor = [UIColor colorWithRed:0.13 green:0.14 blue:0.17 alpha:1.0];
+    bodyLbl.font = bodyFont;
+    bodyLbl.numberOfLines = 0;
+    [card addSubview:bodyLbl];
+
+    innerY += bodyH + 12.0;
+
+    UIView *line = [[UIView alloc] initWithFrame:CGRectMake(0, innerY, cardW, 1.0)];
+    line.backgroundColor = [UIColor colorWithWhite:0.91 alpha:1.0];
+    [card addSubview:line];
+
+    card.frame = CGRectMake(padX, y, cardW, innerY + 1.0);
+    [_contentContainerView addSubview:card];
+    return y + innerY + 12.0;
 }
 
 - (void)renderActiveTab {
@@ -1087,6 +1585,11 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
 
 - (void)renderAllMatchesTabWithWidth:(CGFloat)w {
     CGFloat y = 14.0;
+
+    // ✦ Обзор от ИИ card at top of search results
+    if (_searchResult.aiOverviewText.length > 0) {
+        y = [self addAIOverviewCardWithTitle:_searchResult.aiOverviewTitle text:_searchResult.aiOverviewText atY:y width:w];
+    }
 
     // Tag chips horizontal strip
     if (_searchResult.tags.count > 0) {
@@ -1197,7 +1700,6 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
         y += 66.0;
     }
 
-    // Footer buttons: open full results in Google Lens (working uploadbyurl!) or Yandex
     CGFloat halfW = (w - 38.0) * 0.5;
     if (_searchResult.googleLensURL) {
         CTSActionControl *gBtn = [self makeFooterButtonWithTitle:@"Google Объектив" frame:CGRectMake(14.0, y, halfW, 42.0) bg:CTSGoogleBlue() fg:[UIColor whiteColor] url:_searchResult.googleLensURL];
@@ -1207,7 +1709,7 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
         CTSActionControl *yBtn = [self makeFooterButtonWithTitle:@"Яндекс Картинки" frame:CGRectMake(24.0 + halfW, y, halfW, 42.0) bg:[UIColor colorWithRed:0.945 green:0.953 blue:0.961 alpha:1.0] fg:[UIColor colorWithRed:0.12 green:0.13 blue:0.16 alpha:1.0] url:_searchResult.yandexPageURL];
         [_contentContainerView addSubview:yBtn];
     }
-    y += 84.0;
+    y += 90.0;
 
     _contentContainerView.frame = CGRectMake(0, 0, w, y);
     _contentScrollView.contentSize = CGSizeMake(w, y);
@@ -1291,65 +1793,19 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
 
 - (void)renderTextTabWithWidth:(CGFloat)w {
     CGFloat y = 14.0;
-    if (_isLoadingSearch) {
+    if (_isLoadingSelectedOverview) {
         [_spinner startAnimating];
-        _statusLabel.text = @"Распознаю текст локально...";
+        _statusLabel.text = @"Подбираю обзор от ИИ...";
         _statusLabel.hidden = NO;
-        _contentContainerView.frame = CGRectMake(0, 0, w, 160.0);
-        _contentScrollView.contentSize = CGSizeMake(w, 180.0);
-        return;
-    }
-
-    if (_lastOCRText.length == 0) {
-        UILabel *empty = [[UILabel alloc] initWithFrame:CGRectMake(24.0, 40.0, w - 48.0, 48.0)];
-        empty.text = @"Текст на выбранной области не найден.";
-        empty.textColor = [UIColor colorWithRed:0.42 green:0.44 blue:0.49 alpha:1.0];
-        empty.font = [UIFont systemFontOfSize:14.0];
-        empty.textAlignment = NSTextAlignmentCenter;
-        [_contentContainerView addSubview:empty];
-        _contentContainerView.frame = CGRectMake(0, 0, w, 140.0);
+        _contentContainerView.frame = CGRectMake(0, 0, w, 150.0);
         _contentScrollView.contentSize = CGSizeMake(w, 160.0);
         return;
     }
 
-    UITextView *tv = [[UITextView alloc] initWithFrame:CGRectMake(14.0, y, w - 28.0, 210.0)];
-    tv.backgroundColor = [UIColor colorWithRed:0.955 green:0.961 blue:0.970 alpha:1.0];
-    tv.textColor = [UIColor colorWithRed:0.12 green:0.13 blue:0.16 alpha:1.0];
-    tv.font = [UIFont systemFontOfSize:15.5];
-    tv.text = _lastOCRText;
-    tv.editable = NO;
-    tv.selectable = YES;
-    tv.layer.cornerRadius = 14.0;
-    tv.textContainerInset = UIEdgeInsetsMake(12.0, 12.0, 12.0, 12.0);
-    [_contentContainerView addSubview:tv];
-    y += 224.0;
+    NSString *overview = _selectedOverviewText ?: (_lastOCRText.length > 0 ? @"Потяните синие капли на экране выше, чтобы выделить нужный текст." : @"На экране не найден текст.");
+    y = [self addAIOverviewCardWithTitle:_selectedOverviewTitle text:overview atY:y width:w];
 
-    CGFloat halfW = (w - 38.0) * 0.5;
-    CTSActionControl *copyBtn = [[CTSActionControl alloc] initWithFrame:CGRectMake(14.0, y, halfW, 44.0)];
-    copyBtn.backgroundColor = CTSGoogleBlue();
-    copyBtn.layer.cornerRadius = 22.0;
-    copyBtn.payloadText = _lastOCRText;
-    [copyBtn addTarget:self action:@selector(handleCopyPayloadControl:) forControlEvents:UIControlEventTouchUpInside];
-    UILabel *cl = [[UILabel alloc] initWithFrame:copyBtn.bounds];
-    cl.text = @"Копировать текст";
-    cl.textColor = [UIColor whiteColor];
-    cl.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
-    cl.textAlignment = NSTextAlignmentCenter;
-    cl.userInteractionEnabled = NO;
-    [copyBtn addSubview:cl];
-    [_contentContainerView addSubview:copyBtn];
-
-    UIButton *trBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    trBtn.frame = CGRectMake(24.0 + halfW, y, halfW, 44.0);
-    trBtn.backgroundColor = [UIColor colorWithRed:0.93 green:0.95 blue:0.99 alpha:1.0];
-    [trBtn setTitle:@"Перевести экран" forState:UIControlStateNormal];
-    [trBtn setTitleColor:CTSGoogleBlue() forState:UIControlStateNormal];
-    trBtn.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
-    trBtn.layer.cornerRadius = 22.0;
-    [trBtn addTarget:self action:@selector(handleActivateInPlaceTranslation) forControlEvents:UIControlEventTouchUpInside];
-    [_contentContainerView addSubview:trBtn];
-
-    y += 80.0;
+    y += 60.0;
     _contentContainerView.frame = CGRectMake(0, 0, w, y);
     _contentScrollView.contentSize = CGSizeMake(w, y);
 }
@@ -1385,7 +1841,6 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
     [haptic impactOccurred];
 
-    // Subtle visual confirmation pulse
     [UIView animateWithDuration:0.10 animations:^{
         sender.transform = CGAffineTransformMakeScale(0.96, 0.96);
     } completion:^(BOOL finished) {
@@ -1400,7 +1855,7 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
     NSString *query = [textField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (query.length == 0) return YES;
 
-    NSString *context = (_searchResult.tags.count > 0) ? _searchResult.tags[0] : (_lastOCRText.length > 0 ? [_lastOCRText substringToIndex:MIN((NSUInteger)60, _lastOCRText.length)] : @"");
+    NSString *context = (_searchResult.tags.count > 0 && !_textModeActive) ? _searchResult.tags[0] : @"";
     NSString *combined = context.length > 0 ? [NSString stringWithFormat:@"%@ %@", context, query] : query;
     NSString *encoded = [CTSLensUploader percentEncodeQueryValue:combined];
     NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://www.google.com/search?q=%@", encoded]];
@@ -1414,6 +1869,7 @@ static UIColor *CTSGoogleGreen(void) { return [UIColor colorWithRed:0.20 green:0
 - (void)handleDismiss {
     _requestGeneration++;
     _translateGeneration++;
+    _overviewGeneration++;
     [_searchField resignFirstResponder];
     [UIView animateWithDuration:0.16 animations:^{
         self.view.alpha = 0.0;

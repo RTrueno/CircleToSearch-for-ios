@@ -15,6 +15,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSArray<NSString *> *tags;
 @property (nonatomic, copy) NSArray<CTSVisualMatch *> *similarMatches;
 @property (nonatomic, copy) NSArray<CTSVisualMatch *> *siteMatches;
+@property (nonatomic, copy, nullable) NSString *aiOverviewTitle;
+@property (nonatomic, copy, nullable) NSString *aiOverviewText;
 @property (nonatomic, strong, nullable) NSURL *originalImageURL;
 @property (nonatomic, strong, nullable) NSURL *yandexPageURL;
 @property (nonatomic, strong, nullable) NSURL *googleLensURL;
@@ -31,12 +33,14 @@ typedef void (^CTSVisualSearchCompletion)(CTSVisualSearchResult * _Nullable resu
 typedef void (^CTSImageLoadCompletion)(UIImage * _Nullable image);
 typedef void (^CTSTextBlocksCompletion)(NSArray<CTSTextBlock *> *blocks);
 typedef void (^CTSLinesTranslateCompletion)(NSArray<NSString *> * _Nullable translatedLines, NSString * _Nullable detectedLangCode, NSError * _Nullable error);
+typedef void (^CTSOverviewCompletion)(NSString * _Nullable title, NSString * _Nullable summary);
 
 @interface CTSLensUploader : NSObject
 
 + (nullable UIImage *)captureScreenImage;
 + (nullable UIImage *)cropImage:(UIImage *)image toRect:(CGRect)rect inViewBounds:(CGRect)bounds;
 + (void)searchVisualMatchesForImage:(UIImage *)image completion:(CTSVisualSearchCompletion)completion;
++ (void)fetchOverviewForQuery:(NSString *)query completion:(CTSOverviewCompletion)completion;
 + (void)loadImageFromURL:(NSURL *)url completion:(CTSImageLoadCompletion)completion;
 + (void)recognizeTextBlocksInImage:(UIImage *)image
                         viewBounds:(CGRect)bounds
