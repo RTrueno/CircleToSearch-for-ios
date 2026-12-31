@@ -15,6 +15,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSArray<NSString *> *tags;
 @property (nonatomic, copy) NSArray<CTSVisualMatch *> *similarMatches;
 @property (nonatomic, copy) NSArray<CTSVisualMatch *> *siteMatches;
+@property (nonatomic, copy, nullable) NSString *entityTitle;
+@property (nonatomic, copy, nullable) NSString *entityOverview;
 @property (nonatomic, copy, nullable) NSString *aiOverviewTitle;
 @property (nonatomic, copy, nullable) NSString *aiOverviewText;
 @property (nonatomic, strong, nullable) NSURL *originalImageURL;
@@ -40,12 +42,16 @@ typedef void (^CTSOverviewCompletion)(NSString * _Nullable title, NSString * _Nu
 + (nullable UIImage *)captureScreenImage;
 + (nullable UIImage *)cropImage:(UIImage *)image toRect:(CGRect)rect inViewBounds:(CGRect)bounds;
 + (void)searchVisualMatchesForImage:(UIImage *)image completion:(CTSVisualSearchCompletion)completion;
-+ (void)fetchOverviewForQuery:(NSString *)query completion:(CTSOverviewCompletion)completion;
++ (void)generateAIOverviewForResult:(nullable CTSVisualSearchResult *)result
+                            ocrText:(nullable NSString *)ocrText
+                       userQuestion:(nullable NSString *)userQuestion
+                         completion:(CTSOverviewCompletion)completion;
 + (void)loadImageFromURL:(NSURL *)url completion:(CTSImageLoadCompletion)completion;
 + (void)recognizeTextBlocksInImage:(UIImage *)image
                         viewBounds:(CGRect)bounds
                   regionOfInterest:(CGRect)roi
                         completion:(CTSTextBlocksCompletion)completion;
++ (BOOL)textNeedsTranslationToRussian:(NSString *)text;
 + (void)translateLines:(NSArray<NSString *> *)lines
         targetLanguage:(NSString *)targetLang
             completion:(CTSLinesTranslateCompletion)completion;

@@ -138,7 +138,7 @@ static void CTSInstallActivatorWindow(void) {
     }
 
     gActivatorWindow.frame = CTSHomeBarHotZoneFrame();
-    gActivatorWindow.windowLevel = UIWindowLevelAlert + 50.0;
+    gActivatorWindow.windowLevel = UIWindowLevelAlert + 10.0;
     gActivatorWindow.backgroundColor = [UIColor clearColor];
     gActivatorWindow.clipsToBounds = YES;
     gActivatorWindow.rootViewController = [CTSActivatorController new];

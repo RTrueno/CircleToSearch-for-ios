@@ -1,4 +1,5 @@
 #import "CTSLensUploader.h"
+#import <CoreImage/CoreImage.h>
 #import <Vision/Vision.h>
 #import <dlfcn.h>
 #import <objc/message.h>
@@ -35,6 +36,16 @@ static NSString *CTSStripHTMLTags(NSString *raw) {
     NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"<[^>]+>" options:0 error:nil];
     NSString *cleaned = [re stringByReplacingMatchesInString:raw options:0 range:NSMakeRange(0, raw.length) withTemplate:@""];
     return [CTSUnescapeHTML(cleaned) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
+
+static NSString *CTSCleanMarkdownText(NSString *raw) {
+    if (raw.length == 0) return @"";
+    NSString *s = [raw stringByReplacingOccurrencesOfString:@"**" withString:@""];
+    s = [s stringByReplacingOccurrencesOfString:@"__" withString:@""];
+    s = [s stringByReplacingOccurrencesOfString:@"`" withString:@""];
+    NSRegularExpression *hdrRe = [NSRegularExpression regularExpressionWithPattern:@"(?m)^#{1,6}\\s*" options:0 error:nil];
+    s = [hdrRe stringByReplacingMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:@""];
+    return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
 static NSString *CTSTrimSummaryText(NSString *text, NSUInteger maxLen) {
@@ -85,6 +96,39 @@ static BOOL CTSStringContainsLetters(NSString *text) {
     return [text rangeOfCharacterFromSet:[NSCharacterSet letterCharacterSet]].location != NSNotFound;
 }
 
+static BOOL CTSStringContainsASCIILatin(NSString *text) {
+    static NSCharacterSet *latinSet = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        latinSet = [NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"];
+    });
+    return [text rangeOfCharacterFromSet:latinSet].location != NSNotFound;
+}
+
+static BOOL CTSIsRussianCyrillicChar(unichar ch) {
+    if (ch == 0x0401 || ch == 0x0451) return YES; // Ё, ё
+    if (ch >= 0x0410 && ch <= 0x044F) return YES; // А..я
+    return NO;
+}
+
+static BOOL CTSLooksLikeURLOrHandle(NSString *trimmed) {
+    NSString *lc = trimmed.lowercaseString;
+    if ([lc hasPrefix:@"http://"] || [lc hasPrefix:@"https://"] || [lc hasPrefix:@"www."] || [lc hasPrefix:@"ftp://"]) {
+        return YES;
+    }
+    if ([lc rangeOfString:@"://"].location != NSNotFound && [lc rangeOfString:@" "].location == NSNotFound) {
+        return YES;
+    }
+    if ([lc rangeOfString:@" "].location == NSNotFound &&
+        ([lc hasSuffix:@".com"] || [lc hasSuffix:@".ru"] || [lc hasSuffix:@".org"] ||
+         [lc hasSuffix:@".net"] || [lc hasSuffix:@".io"] || [lc hasSuffix:@".app"] ||
+         [lc hasSuffix:@".me"] || [lc hasSuffix:@".space"] || [lc rangeOfString:@".com/"].location != NSNotFound ||
+         [lc rangeOfString:@".org/"].location != NSNotFound || [lc rangeOfString:@".io/"].location != NSNotFound)) {
+        return YES;
+    }
+    return NO;
+}
+
 static NSArray<NSString *> *CTSAlignLines(NSString *translatedFull, NSArray<NSString *> *chunkLines) {
     NSArray<NSString *> *split = [translatedFull componentsSeparatedByString:@"\n"];
     NSMutableArray<NSString *> *aligned = [NSMutableArray arrayWithCapacity:chunkLines.count];
@@ -100,8 +144,8 @@ static NSArray<NSString *> *CTSAlignLines(NSString *translatedFull, NSArray<NSSt
 }
 
 static void CTSSampleColorsForRect(CGImageRef cgImage, CGRect pixelRect, UIColor **outBg, UIColor **outFg) {
-    UIColor *defaultBg = [UIColor colorWithWhite:0.97 alpha:0.96];
-    UIColor *defaultFg = [UIColor colorWithWhite:0.08 alpha:1.0];
+    UIColor *defaultBg = [UIColor colorWithWhite:0.10 alpha:1.0];
+    UIColor *defaultFg = [UIColor colorWithWhite:0.97 alpha:1.0];
 
     if (!cgImage) {
         *outBg = defaultBg;
@@ -117,7 +161,7 @@ static void CTSSampleColorsForRect(CGImageRef cgImage, CGRect pixelRect, UIColor
         return;
     }
 
-    CGRect expanded = CGRectInset(pixelRect, -4.0, -4.0);
+    CGRect expanded = CGRectInset(pixelRect, -5.0, -4.0);
     CGRect clamped = CGRectIntersection(CGRectIntegral(expanded), CGRectMake(0, 0, (CGFloat)imgW, (CGFloat)imgH));
     size_t w = (size_t)MAX(1.0, clamped.size.width);
     size_t h = (size_t)MAX(1.0, clamped.size.height);
@@ -182,35 +226,54 @@ static void CTSSampleColorsForRect(CGImageRef cgImage, CGRect pixelRect, UIColor
     CGFloat b = (CGFloat)(sumB / (count * 255.0));
     CGFloat luminance = 0.299 * r + 0.587 * g + 0.114 * b;
 
-    *outBg = [UIColor colorWithRed:r green:g blue:b alpha:0.97];
+    // Fully opaque (alpha 1.0) so original text underneath never ghosts through
+    *outBg = [UIColor colorWithRed:r green:g blue:b alpha:1.0];
     *outFg = (luminance > 0.55)
-        ? [UIColor colorWithWhite:0.08 alpha:1.0]
+        ? [UIColor colorWithWhite:0.07 alpha:1.0]
         : [UIColor colorWithWhite:0.97 alpha:1.0];
 }
 
-static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
+static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult * _Nullable result, NSString * _Nullable ocrText) {
+    if (result.entityOverview.length > 25) {
+        return result.entityOverview;
+    }
+
     NSMutableString *out = [NSMutableString string];
     if (result.tags.count > 0) {
-        NSUInteger tagCount = MIN((NSUInteger)3, result.tags.count);
+        NSUInteger tagCount = MIN((NSUInteger)4, result.tags.count);
         NSArray<NSString *> *topTags = [result.tags subarrayWithRange:NSMakeRange(0, tagCount)];
-        [out appendFormat:@"На изображении распознано: %@.", [topTags componentsJoinedByString:@", "]];
+        [out appendFormat:@"На выделенном участке распознано: %@.", [topTags componentsJoinedByString:@", "]];
     }
     if (result.siteMatches.count > 0) {
         CTSVisualMatch *first = result.siteMatches[0];
         if (first.snippet.length > 20) {
             if (out.length > 0) [out appendString:@" "];
-            [out appendString:CTSTrimSummaryText(first.snippet, 190)];
+            [out appendString:CTSTrimSummaryText(first.snippet, 210)];
         } else if (first.title.length > 0) {
             if (out.length > 0) [out appendString:@" "];
-            [out appendFormat:@"Наиболее близкий источник (%@): %@.", first.domain ?: @"сайт", first.title];
+            [out appendFormat:@"Ближайшее совпадение (%@): %@.", first.domain ?: @"источник", first.title];
         }
-    } else if (result.similarMatches.count > 0 && out.length == 0) {
-        [out appendFormat:@"Найдено %lu похожих изображений. Откройте подходящую карточку ниже.", (unsigned long)result.similarMatches.count];
     }
-    return out.length > 0 ? [out copy] : @"Объект загружен в поиск. Посмотрите визуальные совпадения ниже или откройте поиск в Google Объектив.";
+    if (out.length == 0 && ocrText.length > 0) {
+        NSString *oneLine = [[ocrText componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]] componentsJoinedByString:@" • "];
+        [out appendFormat:@"Распознан текст в выделенной области: «%@».", CTSTrimSummaryText(oneLine, 200)];
+    }
+    return out.length > 0 ? [out copy] : @"Объект отправлен в визуальный поиск. Посмотрите найденные совпадения ниже или задайте вопрос об изображении.";
 }
 
 @implementation CTSLensUploader
+
++ (CIContext *)sharedCIContext {
+    static CIContext *ctx = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        ctx = [CIContext contextWithOptions:@{
+            kCIContextUseSoftwareRenderer: @NO,
+            kCIContextCacheIntermediates: @NO
+        }];
+    });
+    return ctx;
+}
 
 + (NSCache<NSURL *, UIImage *> *)imageCache {
     static NSCache<NSURL *, UIImage *> *cache = nil;
@@ -228,14 +291,13 @@ static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
     dispatch_once(&onceToken, ^{
         NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         config.timeoutIntervalForRequest = 14.0;
-        config.timeoutIntervalForResource = 20.0;
+        config.timeoutIntervalForResource = 22.0;
         config.HTTPMaximumConnectionsPerHost = 6;
         session = [NSURLSession sessionWithConfiguration:config];
     });
     return session;
 }
 
-// Strict RFC 3986 percent-encoding safe for both URL query params & application/x-www-form-urlencoded POST bodies
 + (NSString *)percentEncodeQueryValue:(NSString *)value {
     if (value.length == 0) return @"";
     static NSCharacterSet *unreserved = nil;
@@ -246,6 +308,40 @@ static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
     return [value stringByAddingPercentEncodingWithAllowedCharacters:unreserved] ?: @"";
 }
 
+#pragma mark - Screen Capture & Safe Bitmap Normalization (Fixes Black Crop Bug)
+
++ (nullable UIImage *)normalizeScreenUIImage:(UIImage *)rawImage targetBounds:(CGRect)bounds scale:(CGFloat)scale {
+    if (!rawImage) return nil;
+
+    // 1. Primary path: CoreImage GPU readback materializes IOSurface-backed _UICreateScreenUIImage
+    // into a standard uncompressed RGBA CGImage so sub-cropping & Vision OCR never see black pixels.
+    CIImage *ci = nil;
+    if (rawImage.CGImage) {
+        ci = [CIImage imageWithCGImage:rawImage.CGImage];
+    }
+    if (!ci) {
+        ci = [[CIImage alloc] initWithImage:rawImage];
+    }
+    if (ci && !CGRectIsEmpty(ci.extent)) {
+        CGImageRef cleanCG = [[self sharedCIContext] createCGImage:ci fromRect:ci.extent];
+        if (cleanCG) {
+            UIImage *cleanImg = [UIImage imageWithCGImage:cleanCG scale:scale orientation:UIImageOrientationUp];
+            CGImageRelease(cleanCG);
+            return cleanImg;
+        }
+    }
+
+    // 2. Fallback path: UIGraphicsImageRenderer drawInRect
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = scale;
+    format.opaque = YES;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:bounds.size format:format];
+    UIImage *drawn = [renderer imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull ctx) {
+        [rawImage drawInRect:CGRectMake(0, 0, bounds.size.width, bounds.size.height)];
+    }];
+    return drawn ?: rawImage;
+}
+
 + (nullable UIImage *)captureScreenImage {
     static CTSCreateScreenImageFn createScreenImageFn = NULL;
     static dispatch_once_t onceToken;
@@ -253,19 +349,22 @@ static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
         createScreenImageFn = (CTSCreateScreenImageFn)dlsym(RTLD_DEFAULT, "_UICreateScreenUIImage");
     });
 
+    CGRect bounds = [UIScreen mainScreen].bounds;
+    CGFloat scale = [UIScreen mainScreen].scale;
+
     if (createScreenImageFn) {
-        CFTypeRef rawImage = createScreenImageFn();
-        if (rawImage) {
-            UIImage *image = (__bridge_transfer UIImage *)rawImage;
-            if (image && image.CGImage) {
-                return image;
+        CFTypeRef rawRef = createScreenImageFn();
+        if (rawRef) {
+            UIImage *rawImage = (__bridge_transfer UIImage *)rawRef;
+            UIImage *normalized = [self normalizeScreenUIImage:rawImage targetBounds:bounds scale:scale];
+            if (normalized && normalized.CGImage) {
+                return normalized;
             }
         }
     }
 
-    CGRect bounds = [UIScreen mainScreen].bounds;
     UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
-    format.scale = [UIScreen mainScreen].scale;
+    format.scale = scale;
     format.opaque = YES;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:bounds.size format:format];
     return [renderer imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull ctx) {
@@ -281,63 +380,56 @@ static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
     }];
 }
 
-+ (UIImage *)downscaleIfNeeded:(UIImage *)image maxDimension:(CGFloat)maxDim {
-    CGSize size = image.size;
-    CGFloat maxSide = MAX(size.width, size.height);
++ (UIImage *)downscaleIfNeeded:(UIImage *)image maxPixelDimension:(CGFloat)maxDim {
+    CGFloat pixelW = image.size.width * image.scale;
+    CGFloat pixelH = image.size.height * image.scale;
+    CGFloat maxSide = MAX(pixelW, pixelH);
     if (maxSide <= maxDim || maxSide <= 0.0) {
         return image;
     }
 
     CGFloat ratio = maxDim / maxSide;
-    CGSize targetSize = CGSizeMake(floor(size.width * ratio), floor(size.height * ratio));
+    CGSize targetPixels = CGSizeMake(MAX(1.0, floor(pixelW * ratio)), MAX(1.0, floor(pixelH * ratio)));
     UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
     format.scale = 1.0;
     format.opaque = YES;
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:targetSize format:format];
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:targetPixels format:format];
     return [renderer imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull ctx) {
-        [image drawInRect:CGRectMake(0, 0, targetSize.width, targetSize.height)];
+        [image drawInRect:CGRectMake(0, 0, targetPixels.width, targetPixels.height)];
+    }];
+}
+
++ (nullable UIImage *)cropFullScaleImage:(UIImage *)image toRect:(CGRect)rect inViewBounds:(CGRect)bounds {
+    if (!image || bounds.size.width <= 0 || bounds.size.height <= 0) {
+        return nil;
+    }
+
+    CGRect clamped = CGRectIntersection(rect, bounds);
+    if (CGRectIsEmpty(clamped) || clamped.size.width < 12.0 || clamped.size.height < 12.0) {
+        return nil;
+    }
+
+    CGFloat scale = image.scale > 0.0 ? image.scale : [UIScreen mainScreen].scale;
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = scale;
+    format.opaque = YES;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:clamped.size format:format];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull ctx) {
+        [image drawInRect:CGRectMake(-clamped.origin.x, -clamped.origin.y, bounds.size.width, bounds.size.height)];
     }];
 }
 
 + (nullable UIImage *)cropImage:(UIImage *)image toRect:(CGRect)rect inViewBounds:(CGRect)bounds {
-    if (!image || !image.CGImage || bounds.size.width <= 0 || bounds.size.height <= 0) {
-        return nil;
-    }
-
-    CGImageRef sourceCG = image.CGImage;
-    CGFloat imgW = (CGFloat)CGImageGetWidth(sourceCG);
-    CGFloat imgH = (CGFloat)CGImageGetHeight(sourceCG);
-
-    CGFloat scaleX = imgW / bounds.size.width;
-    CGFloat scaleY = imgH / bounds.size.height;
-
-    CGRect pixelRect = CGRectMake(
-        floor(rect.origin.x * scaleX),
-        floor(rect.origin.y * scaleY),
-        ceil(rect.size.width * scaleX),
-        ceil(rect.size.height * scaleY)
-    );
-
-    pixelRect = CGRectIntersection(pixelRect, CGRectMake(0, 0, imgW, imgH));
-    if (CGRectIsEmpty(pixelRect) || pixelRect.size.width < 16 || pixelRect.size.height < 16) {
-        return nil;
-    }
-
-    CGImageRef croppedCG = CGImageCreateWithImageInRect(sourceCG, pixelRect);
-    if (!croppedCG) {
-        return nil;
-    }
-
-    UIImage *cropped = [UIImage imageWithCGImage:croppedCG scale:1.0 orientation:UIImageOrientationUp];
-    CGImageRelease(croppedCG);
-
-    return [self downscaleIfNeeded:cropped maxDimension:1080.0];
+    UIImage *cropped = [self cropFullScaleImage:image toRect:rect inViewBounds:bounds];
+    if (!cropped) return nil;
+    return [self downscaleIfNeeded:cropped maxPixelDimension:1080.0];
 }
 
-#pragma mark - Yandex CBIR Visual Search + AI Overview Enrichment
+#pragma mark - Yandex CBIR Visual Search
 
 + (void)searchVisualMatchesForImage:(UIImage *)image completion:(CTSVisualSearchCompletion)completion {
-    NSData *jpegData = UIImageJPEGRepresentation([self downscaleIfNeeded:image maxDimension:1080.0], 0.80);
+    UIImage *prepared = [self downscaleIfNeeded:image maxPixelDimension:1080.0];
+    NSData *jpegData = UIImageJPEGRepresentation(prepared, 0.82);
     if (!jpegData) {
         dispatch_async(dispatch_get_main_queue(), ^{
             completion(nil, [NSError errorWithDomain:@"CTSLensUploader" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"Не удалось подготовить изображение"}]);
@@ -425,7 +517,6 @@ static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
             partial.tags = @[];
             partial.similarMatches = @[];
             partial.siteMatches = @[];
-            partial.aiOverviewText = @"Изображение загружено, но не удалось получить превью. Откройте результаты в Google Объектив или Яндексе ниже.";
             partial.originalImageURL = originalImageURL;
             partial.yandexPageURL = searchURL;
             partial.googleLensURL = googleLensURL;
@@ -441,26 +532,6 @@ static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
         parsed.yandexPageURL = searchURL;
         parsed.googleLensURL = googleLensURL;
 
-        // If Yandex didn't provide an entity description, enrich via Russian Wikipedia summary
-        if (parsed.aiOverviewText.length == 0 && parsed.tags.count > 0) {
-            [self fetchOverviewForQuery:parsed.tags[0] completion:^(NSString * _Nullable wikiTitle, NSString * _Nullable wikiSummary) {
-                if (wikiSummary.length > 0) {
-                    parsed.aiOverviewTitle = wikiTitle;
-                    parsed.aiOverviewText = wikiSummary;
-                } else {
-                    parsed.aiOverviewText = CTSSynthesizeFallbackOverview(parsed);
-                }
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    completion(parsed, nil);
-                });
-            }];
-            return;
-        }
-
-        if (parsed.aiOverviewText.length == 0) {
-            parsed.aiOverviewText = CTSSynthesizeFallbackOverview(parsed);
-        }
-
         dispatch_async(dispatch_get_main_queue(), ^{
             completion(parsed, nil);
         });
@@ -469,7 +540,6 @@ static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
 }
 
 + (void)extractObjectOverviewFromState:(NSDictionary *)initialState intoResult:(CTSVisualSearchResult *)result {
-    // 1. Check cbirObjectResponses
     NSDictionary *objResp = [initialState[@"cbirObjectResponses"] isKindOfClass:[NSDictionary class]] ? initialState[@"cbirObjectResponses"] : nil;
     NSArray *responses = [objResp[@"objectResponses"] isKindOfClass:[NSArray class]] ? objResp[@"objectResponses"] : nil;
     for (id item in responses) {
@@ -478,13 +548,12 @@ static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
         NSString *title = [d[@"title"] isKindOfClass:[NSString class]] ? d[@"title"] : nil;
         NSString *text = [d[@"text"] isKindOfClass:[NSString class]] ? d[@"text"] : ([d[@"description"] isKindOfClass:[NSString class]] ? d[@"description"] : nil);
         if (text.length > 25) {
-            result.aiOverviewTitle = title;
-            result.aiOverviewText = CTSTrimSummaryText(CTSStripHTMLTags(text), 300);
+            result.entityTitle = title;
+            result.entityOverview = CTSTrimSummaryText(CTSStripHTMLTags(text), 320);
             return;
         }
     }
 
-    // 2. Check cbirMetadoc
     NSDictionary *metadoc = [initialState[@"cbirMetadoc"] isKindOfClass:[NSDictionary class]] ? initialState[@"cbirMetadoc"] : nil;
     NSArray *records = [metadoc[@"records"] isKindOfClass:[NSArray class]] ? metadoc[@"records"] : nil;
     for (id item in records) {
@@ -493,8 +562,8 @@ static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
         NSString *title = [d[@"title"] isKindOfClass:[NSString class]] ? d[@"title"] : ([d[@"label"] isKindOfClass:[NSString class]] ? d[@"label"] : nil);
         NSString *desc = [d[@"description"] isKindOfClass:[NSString class]] ? d[@"description"] : ([d[@"value"] isKindOfClass:[NSString class]] ? d[@"value"] : nil);
         if (desc.length > 25) {
-            result.aiOverviewTitle = title;
-            result.aiOverviewText = CTSTrimSummaryText(CTSStripHTMLTags(desc), 300);
+            result.entityTitle = title;
+            result.entityOverview = CTSTrimSummaryText(CTSStripHTMLTags(desc), 320);
             return;
         }
     }
@@ -602,78 +671,109 @@ static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
     return result;
 }
 
-#pragma mark - Russian Wikipedia Summary (AI Overview Enrichment)
+#pragma mark - Real LLM «Обзор от ИИ» (Pollinations OpenAI Endpoint + Visual & OCR Context)
 
-+ (void)fetchOverviewForQuery:(NSString *)query completion:(CTSOverviewCompletion)completion {
-    NSString *trimmed = [query stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (trimmed.length < 2) {
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, nil); });
++ (void)generateAIOverviewForResult:(nullable CTSVisualSearchResult *)result
+                            ocrText:(nullable NSString *)ocrText
+                       userQuestion:(nullable NSString *)userQuestion
+                         completion:(CTSOverviewCompletion)completion {
+    NSMutableString *context = [NSMutableString string];
+
+    if (ocrText.length > 0) {
+        NSString *clippedOCR = ocrText.length > 650 ? [ocrText substringToIndex:650] : ocrText;
+        [context appendFormat:@"Текст внутри обведённой области (OCR):\n%@\n\n", clippedOCR];
+    }
+    if (result.entityTitle.length > 0 || result.entityOverview.length > 0) {
+        [context appendFormat:@"Распознанный объект: %@ — %@\n\n", result.entityTitle ?: @"", result.entityOverview ?: @""];
+    }
+    if (result.tags.count > 0) {
+        NSUInteger n = MIN((NSUInteger)6, result.tags.count);
+        [context appendFormat:@"Визуальные теги изображения: %@\n", [[result.tags subarrayWithRange:NSMakeRange(0, n)] componentsJoinedByString:@", "]];
+    }
+    if (result.siteMatches.count > 0) {
+        [context appendString:@"Найденные страницы с этим изображением:\n"];
+        NSUInteger n = MIN((NSUInteger)4, result.siteMatches.count);
+        for (NSUInteger i = 0; i < n; i++) {
+            CTSVisualMatch *m = result.siteMatches[i];
+            [context appendFormat:@"- %@ (%@): %@\n", m.title ?: @"", m.domain ?: @"", m.snippet ?: @""];
+        }
+    } else if (result.similarMatches.count > 0) {
+        [context appendString:@"Похожие визуальные совпадения:\n"];
+        NSUInteger n = MIN((NSUInteger)4, result.similarMatches.count);
+        for (NSUInteger i = 0; i < n; i++) {
+            CTSVisualMatch *m = result.similarMatches[i];
+            [context appendFormat:@"- %@ (%@)\n", m.title ?: @"", m.domain ?: @""];
+        }
+    }
+
+    NSString *trimmedQuestion = [userQuestion stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (context.length == 0 && trimmedQuestion.length == 0) {
+        NSString *fallback = CTSSynthesizeFallbackOverview(result, ocrText);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(result.entityTitle, fallback);
+        });
         return;
     }
 
-    NSString *shortQuery = trimmed.length > 100 ? [trimmed substringToIndex:100] : trimmed;
-    NSString *searchURLStr = [NSString stringWithFormat:@"https://ru.wikipedia.org/w/api.php?action=query&list=search&srsearch=%@&format=json&srlimit=1",
-                              [self percentEncodeQueryValue:shortQuery]];
-    NSURL *searchURL = [NSURL URLWithString:searchURLStr];
-    if (!searchURL) {
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, nil); });
+    NSString *userPrompt = nil;
+    if (trimmedQuestion.length > 0) {
+        userPrompt = [NSString stringWithFormat:@"Данные о выделенной области экрана:\n%@\nВопрос пользователя: %@\nОтветь точно, понятно и по существу на русском языке (2–4 предложения, без символов Markdown).", context, trimmedQuestion];
+    } else {
+        userPrompt = [NSString stringWithFormat:@"Данные о выделенной пользователем области экрана:\n%@\nОбъясни человеку простым и понятным русским языком (2–4 предложения, без символов Markdown * и #), что именно он обвёл (что это за объект, товар, персонаж, интерфейс, репозиторий или текст и для чего он нужен). Не пиши фразы вроде «судя по OCR» или «по тегам поиска» — сразу давай готовый умный обзор.", context];
+    }
+
+    NSDictionary *payload = @{
+        @"model": @"openai-fast",
+        @"temperature": @0.3,
+        @"messages": @[
+            @{
+                @"role": @"system",
+                @"content": @"Ты — встроенный ИИ-ассистент «Обзор от ИИ» функции Circle to Search. Отвечай всегда на русском языке, кратко (2–4 предложения), информативно, естественно и без Markdown-разметки."
+            },
+            @{
+                @"role": @"user",
+                @"content": userPrompt
+            }
+        ]
+    };
+
+    NSData *jsonBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    NSURL *url = [NSURL URLWithString:@"https://text.pollinations.ai/openai"];
+    if (!jsonBody || !url) {
+        NSString *fallback = CTSSynthesizeFallbackOverview(result, ocrText);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(result.entityTitle, fallback);
+        });
         return;
     }
 
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:searchURL];
-    req.timeoutInterval = 8.0;
-    [req setValue:@"CircleToSearch/2.1 (iOS)" forHTTPHeaderField:@"User-Agent"];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"POST";
+    req.timeoutInterval = 12.0;
+    [req setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:CTSMobileUserAgent forHTTPHeaderField:@"User-Agent"];
+    req.HTTPBody = jsonBody;
 
     NSURLSessionDataTask *task = [[self sharedSession] dataTaskWithRequest:req completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
-        if (error || data.length == 0) {
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, nil); });
-            return;
-        }
-
-        id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        NSArray *searchArr = ([root isKindOfClass:[NSDictionary class]] && [root[@"query"] isKindOfClass:[NSDictionary class]]) ? root[@"query"][@"search"] : nil;
-        if (![searchArr isKindOfClass:[NSArray class]] || searchArr.count == 0 || ![searchArr[0] isKindOfClass:[NSDictionary class]]) {
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, nil); });
-            return;
-        }
-
-        NSDictionary *hit = searchArr[0];
-        NSString *title = [hit[@"title"] isKindOfClass:[NSString class]] ? hit[@"title"] : nil;
-        NSString *snippet = [hit[@"snippet"] isKindOfClass:[NSString class]] ? CTSStripHTMLTags(hit[@"snippet"]) : nil;
-        if (title.length == 0) {
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, nil); });
-            return;
-        }
-
-        NSString *underscored = [title stringByReplacingOccurrencesOfString:@" " withString:@"_"];
-        NSString *summaryURLStr = [NSString stringWithFormat:@"https://ru.wikipedia.org/api/rest_v1/page/summary/%@",
-                                   [self percentEncodeQueryValue:underscored]];
-        NSURL *summaryURL = [NSURL URLWithString:summaryURLStr];
-        if (!summaryURL) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(title, snippet.length > 0 ? CTSTrimSummaryText(snippet, 280) : nil);
-            });
-            return;
-        }
-
-        NSMutableURLRequest *sumReq = [NSMutableURLRequest requestWithURL:summaryURL];
-        sumReq.timeoutInterval = 8.0;
-        [sumReq setValue:@"CircleToSearch/2.1 (iOS)" forHTTPHeaderField:@"User-Agent"];
-
-        NSURLSessionDataTask *sumTask = [[self sharedSession] dataTaskWithRequest:sumReq completionHandler:^(NSData * _Nullable sData, NSURLResponse * _Nullable sResp, NSError * _Nullable sErr) {
-            NSString *extract = nil;
-            if (!sErr && sData.length > 0) {
-                id sObj = [NSJSONSerialization JSONObjectWithData:sData options:0 error:nil];
-                if ([sObj isKindOfClass:[NSDictionary class]] && [sObj[@"extract"] isKindOfClass:[NSString class]]) {
-                    extract = sObj[@"extract"];
+        NSString *aiAnswer = nil;
+        if (!error && data.length > 0) {
+            id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([root isKindOfClass:[NSDictionary class]]) {
+                NSArray *choices = [root[@"choices"] isKindOfClass:[NSArray class]] ? root[@"choices"] : nil;
+                if (choices.count > 0 && [choices[0] isKindOfClass:[NSDictionary class]]) {
+                    NSDictionary *msg = [choices[0][@"message"] isKindOfClass:[NSDictionary class]] ? choices[0][@"message"] : nil;
+                    if ([msg[@"content"] isKindOfClass:[NSString class]]) {
+                        aiAnswer = CTSCleanMarkdownText(msg[@"content"]);
+                    }
                 }
             }
-            NSString *finalText = (extract.length > 20) ? CTSTrimSummaryText(extract, 300) : ((snippet.length > 20) ? CTSTrimSummaryText(snippet, 260) : nil);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(title, finalText);
-            });
-        }];
-        [sumTask resume];
+        }
+
+        NSString *title = trimmedQuestion.length > 0 ? nil : result.entityTitle;
+        NSString *finalText = (aiAnswer.length >= 16) ? aiAnswer : CTSSynthesizeFallbackOverview(result, ocrText);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(title, finalText);
+        });
     }];
     [task resume];
 }
@@ -712,35 +812,29 @@ static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
                         viewBounds:(CGRect)bounds
                   regionOfInterest:(CGRect)roi
                         completion:(CTSTextBlocksCompletion)completion {
-    CGImageRef sourceCG = image.CGImage;
-    if (!sourceCG || bounds.size.width <= 0 || bounds.size.height <= 0) {
+    if (!image || !image.CGImage || bounds.size.width <= 0 || bounds.size.height <= 0) {
         dispatch_async(dispatch_get_main_queue(), ^{
             completion(@[]);
         });
         return;
     }
 
-    CGFloat fullW = (CGFloat)CGImageGetWidth(sourceCG);
-    CGFloat fullH = (CGFloat)CGImageGetHeight(sourceCG);
-
+    BOOL hasROI = (!CGRectIsEmpty(roi) && roi.size.width >= 16.0 && roi.size.height >= 16.0);
     CGRect targetViewRect = bounds;
-    CGRect cropPixels = CGRectMake(0, 0, fullW, fullH);
-    BOOL hasROI = (!CGRectIsEmpty(roi) && roi.size.width >= 20.0 && roi.size.height >= 20.0);
+    UIImage *workImage = image;
 
     if (hasROI) {
         CGRect clampedROI = CGRectIntersection(roi, bounds);
         if (!CGRectIsEmpty(clampedROI)) {
-            targetViewRect = clampedROI;
-            CGFloat sx = fullW / bounds.size.width;
-            CGFloat sy = fullH / bounds.size.height;
-            cropPixels = CGRectIntersection(
-                CGRectMake(floor(clampedROI.origin.x * sx), floor(clampedROI.origin.y * sy), ceil(clampedROI.size.width * sx), ceil(clampedROI.size.height * sy)),
-                CGRectMake(0, 0, fullW, fullH)
-            );
+            UIImage *cropped = [self cropFullScaleImage:image toRect:clampedROI inViewBounds:bounds];
+            if (cropped && cropped.CGImage) {
+                targetViewRect = clampedROI;
+                workImage = cropped;
+            }
         }
     }
 
-    CGImageRef workCG = CGImageCreateWithImageInRect(sourceCG, cropPixels);
+    CGImageRef workCG = CGImageRetain(workImage.CGImage);
     if (!workCG) {
         dispatch_async(dispatch_get_main_queue(), ^{
             completion(@[]);
@@ -762,7 +856,9 @@ static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
             for (VNRecognizedTextObservation *obs in req.results) {
                 VNRecognizedText *top = [obs topCandidates:1].firstObject;
                 NSString *txt = [top.string stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                if (txt.length == 0 || !CTSStringContainsLetters(txt)) continue;
+                if (txt.length == 0) continue;
+                // Keep URLs/numbers inside regional OCR for easy copying, require letters only for full-screen scan
+                if (!hasROI && !CTSStringContainsLetters(txt)) continue;
 
                 CGRect bbox = obs.boundingBox;
                 CGFloat vx = targetViewRect.origin.x + bbox.origin.x * targetViewRect.size.width;
@@ -772,7 +868,7 @@ static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
                 CGRect viewFrame = CGRectMake(vx, vy, vw, vh);
 
                 if (!hasROI && CGRectGetMaxY(viewFrame) < 42.0) continue;
-                if (viewFrame.size.width < 12.0 || viewFrame.size.height < 8.0) continue;
+                if (viewFrame.size.width < 10.0 || viewFrame.size.height < 7.0) continue;
 
                 CGRect obsPixelRect = CGRectMake(
                     bbox.origin.x * workW,
@@ -795,7 +891,7 @@ static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
         }];
 
         request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-        request.recognitionLanguages = @[@"en-US", @"ru-RU", @"de-DE", @"fr-FR", @"es-ES", @"it-IT", @"pt-BR", @"zh-Hans", @"ja-JP", @"ko-KR"];
+        request.recognitionLanguages = @[@"ru-RU", @"en-US", @"de-DE", @"fr-FR", @"es-ES", @"it-IT", @"pt-BR"];
         request.usesLanguageCorrection = YES;
 
         VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:workCG options:@{}];
@@ -816,13 +912,39 @@ static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
     });
 }
 
-#pragma mark - 3-Tier POST Translation Cascade (Yandex -> Google GTX -> Google clients5)
+#pragma mark - Foreign Language Filter & Reliable Translation (clients5 POST + MyMemory Fallback)
 
-+ (void)translateChunkTier3GoogleClients5:(NSArray<NSString *> *)chunkLines
-                           targetLanguage:(NSString *)targetLang
-                               completion:(void (^)(NSArray<NSString *> * _Nullable outLines, NSString * _Nullable lang, NSError * _Nullable err))completion {
++ (BOOL)textNeedsTranslationToRussian:(NSString *)text {
+    NSString *trimmed = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length < 2) return NO;
+    if (CTSLooksLikeURLOrHandle(trimmed)) return NO;
+
+    NSCharacterSet *letterSet = [NSCharacterSet letterCharacterSet];
+    NSUInteger rusCount = 0;
+    NSUInteger foreignCount = 0;
+
+    for (NSUInteger i = 0; i < trimmed.length; i++) {
+        unichar ch = [trimmed characterAtIndex:i];
+        if (CTSIsRussianCyrillicChar(ch)) {
+            rusCount++;
+        } else if ([letterSet characterIsMember:ch]) {
+            foreignCount++;
+        }
+    }
+
+    if (foreignCount == 0) return NO;
+    if (rusCount > foreignCount && foreignCount <= 2) return NO;
+    return YES;
+}
+
++ (void)requestClients5TranslationForChunk:(NSArray<NSString *> *)chunkLines
+                            sourceLanguage:(NSString *)sourceLang
+                            targetLanguage:(NSString *)targetLang
+                                completion:(void (^)(NSArray<NSString *> * _Nullable outLines, NSString * _Nullable lang, NSError * _Nullable err))completion {
     NSString *joined = [chunkLines componentsJoinedByString:@"\n"];
-    NSString *urlStr = [NSString stringWithFormat:@"https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=%@", [self percentEncodeQueryValue:targetLang]];
+    NSString *urlStr = [NSString stringWithFormat:@"https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=%@&tl=%@",
+                        [self percentEncodeQueryValue:sourceLang],
+                        [self percentEncodeQueryValue:targetLang]];
     NSURL *url = [NSURL URLWithString:urlStr];
     if (!url) {
         completion(nil, nil, [NSError errorWithDomain:@"CTSLensUploader" code:-33 userInfo:@{NSLocalizedDescriptionKey: @"Invalid clients5 URL"}]);
@@ -838,8 +960,9 @@ static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
     req.HTTPBody = [bodyStr dataUsingEncoding:NSUTF8StringEncoding];
 
     NSURLSessionDataTask *task = [[self sharedSession] dataTaskWithRequest:req completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
-        if (error || data.length == 0) {
-            completion(nil, nil, error ?: [NSError errorWithDomain:@"CTSLensUploader" code:-34 userInfo:@{NSLocalizedDescriptionKey: @"Пустой ответ clients5"}]);
+        NSHTTPURLResponse *httpResp = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
+        if (error || data.length == 0 || (httpResp && httpResp.statusCode != 200)) {
+            completion(nil, nil, error ?: [NSError errorWithDomain:@"CTSLensUploader" code:(httpResp ? httpResp.statusCode : -34) userInfo:@{NSLocalizedDescriptionKey: @"Ошибка сервера перевода"}]);
             return;
         }
 
@@ -858,57 +981,63 @@ static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
         }
 
         if (full.length == 0) {
-            completion(nil, nil, [NSError errorWithDomain:@"CTSLensUploader" code:-35 userInfo:@{NSLocalizedDescriptionKey: @"Не удалось разобрать ответ clients5"}]);
+            completion(nil, nil, [NSError errorWithDomain:@"CTSLensUploader" code:-35 userInfo:@{NSLocalizedDescriptionKey: @"Не удалось разобрать перевод"}]);
             return;
         }
-        completion(CTSAlignLines(full, chunkLines), detected, nil);
+
+        // If sl=auto misclassified English/Latin text as Russian ("ru"), immediately retry with explicit sl=en
+        if ([sourceLang isEqualToString:@"auto"] &&
+            CTSStringContainsASCIILatin(joined) &&
+            (detected.length == 0 || [detected.lowercaseString hasPrefix:@"ru"])) {
+            [self requestClients5TranslationForChunk:chunkLines sourceLanguage:@"en" targetLanguage:targetLang completion:^(NSArray<NSString *> * _Nullable retryLines, NSString * _Nullable retryLang, NSError * _Nullable retryErr) {
+                if (retryLines && !retryErr) {
+                    completion(retryLines, @"en", nil);
+                } else {
+                    completion(CTSAlignLines(full, chunkLines), @"en", nil);
+                }
+            }];
+            return;
+        }
+
+        NSString *finalLang = detected.length > 0 ? detected : ([sourceLang isEqualToString:@"auto"] ? @"en" : sourceLang);
+        completion(CTSAlignLines(full, chunkLines), finalLang, nil);
     }];
     [task resume];
 }
 
-+ (void)translateChunkTier2GoogleGTX:(NSArray<NSString *> *)chunkLines
-                      targetLanguage:(NSString *)targetLang
-                          completion:(void (^)(NSArray<NSString *> * _Nullable outLines, NSString * _Nullable lang, NSError * _Nullable err))completion {
++ (void)translateChunkFallbackMyMemory:(NSArray<NSString *> *)chunkLines
+                        targetLanguage:(NSString *)targetLang
+                            completion:(void (^)(NSArray<NSString *> * _Nullable outLines, NSString * _Nullable lang, NSError * _Nullable err))completion {
     NSString *joined = [chunkLines componentsJoinedByString:@"\n"];
-    NSString *urlStr = [NSString stringWithFormat:@"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=%@&dt=t", [self percentEncodeQueryValue:targetLang]];
+    NSString *src = CTSStringContainsASCIILatin(joined) ? @"en" : @"autodetect";
+    NSString *pair = [NSString stringWithFormat:@"%@|%@", src, targetLang];
+    NSString *urlStr = [NSString stringWithFormat:@"https://api.mymemory.translated.net/get?q=%@&langpair=%@",
+                        [self percentEncodeQueryValue:joined],
+                        [self percentEncodeQueryValue:pair]];
     NSURL *url = [NSURL URLWithString:urlStr];
     if (!url) {
-        [self translateChunkTier3GoogleClients5:chunkLines targetLanguage:targetLang completion:completion];
+        completion(nil, nil, [NSError errorWithDomain:@"CTSLensUploader" code:-40 userInfo:@{NSLocalizedDescriptionKey: @"Invalid fallback URL"}]);
         return;
     }
 
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
-    req.HTTPMethod = @"POST";
     req.timeoutInterval = 10.0;
-    [req setValue:@"application/x-www-form-urlencoded; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
     [req setValue:CTSMobileUserAgent forHTTPHeaderField:@"User-Agent"];
-    NSString *bodyStr = [NSString stringWithFormat:@"q=%@", [self percentEncodeQueryValue:joined]];
-    req.HTTPBody = [bodyStr dataUsingEncoding:NSUTF8StringEncoding];
 
     NSURLSessionDataTask *task = [[self sharedSession] dataTaskWithRequest:req completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
         if (!error && data.length > 0) {
             id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-            if ([root isKindOfClass:[NSArray class]]) {
-                NSArray *rootArr = (NSArray *)root;
-                NSMutableString *full = [NSMutableString string];
-                if (rootArr.count > 0 && [rootArr[0] isKindOfClass:[NSArray class]]) {
-                    for (id item in (NSArray *)rootArr[0]) {
-                        if ([item isKindOfClass:[NSArray class]]) {
-                            NSArray *seg = (NSArray *)item;
-                            if (seg.count > 0 && [seg[0] isKindOfClass:[NSString class]]) {
-                                [full appendString:(NSString *)seg[0]];
-                            }
-                        }
-                    }
-                }
-                NSString *detected = (rootArr.count > 2 && [rootArr[2] isKindOfClass:[NSString class]]) ? rootArr[2] : nil;
-                if (full.length > 0) {
-                    completion(CTSAlignLines(full, chunkLines), detected, nil);
+            if ([root isKindOfClass:[NSDictionary class]]) {
+                NSDictionary *respData = [root[@"responseData"] isKindOfClass:[NSDictionary class]] ? root[@"responseData"] : nil;
+                NSString *tr = [respData[@"translatedText"] isKindOfClass:[NSString class]] ? respData[@"translatedText"] : nil;
+                if (tr.length > 0) {
+                    NSString *unescaped = CTSUnescapeHTML(tr);
+                    completion(CTSAlignLines(unescaped, chunkLines), ([src isEqualToString:@"en"] ? @"en" : nil), nil);
                     return;
                 }
             }
         }
-        [self translateChunkTier3GoogleClients5:chunkLines targetLanguage:targetLang completion:completion];
+        completion(nil, nil, error ?: [NSError errorWithDomain:@"CTSLensUploader" code:-41 userInfo:@{NSLocalizedDescriptionKey: @"Сервис перевода недоступен"}]);
     }];
     [task resume];
 }
@@ -917,46 +1046,13 @@ static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
         targetLanguage:(NSString *)targetLang
             completion:(void (^)(NSArray<NSString *> * _Nullable outLines, NSString * _Nullable lang, NSError * _Nullable err))completion {
     NSString *target = targetLang.length > 0 ? targetLang : @"ru";
-    NSString *joined = [chunkLines componentsJoinedByString:@"\n"];
-
-    // Tier 1: Yandex Translate Android API (works directly in Russia without VPN)
-    NSString *urlStr = [NSString stringWithFormat:@"https://translate.yandex.net/api/v1/tr.json/translate?srv=android&lang=%@", [self percentEncodeQueryValue:target]];
-    NSURL *url = [NSURL URLWithString:urlStr];
-    if (!url) {
-        [self translateChunkTier2GoogleGTX:chunkLines targetLanguage:target completion:completion];
-        return;
-    }
-
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
-    req.HTTPMethod = @"POST";
-    req.timeoutInterval = 10.0;
-    [req setValue:@"application/x-www-form-urlencoded; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
-    [req setValue:CTSMobileUserAgent forHTTPHeaderField:@"User-Agent"];
-    NSString *bodyStr = [NSString stringWithFormat:@"text=%@", [self percentEncodeQueryValue:joined]];
-    req.HTTPBody = [bodyStr dataUsingEncoding:NSUTF8StringEncoding];
-
-    NSURLSessionDataTask *task = [[self sharedSession] dataTaskWithRequest:req completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
-        if (!error && data.length > 0) {
-            id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-            if ([root isKindOfClass:[NSDictionary class]]) {
-                NSDictionary *dict = (NSDictionary *)root;
-                NSInteger code = [dict[@"code"] integerValue];
-                NSArray *textArr = [dict[@"text"] isKindOfClass:[NSArray class]] ? dict[@"text"] : nil;
-                if (code == 200 && textArr.count > 0 && [textArr[0] isKindOfClass:[NSString class]]) {
-                    NSString *full = (NSString *)textArr[0];
-                    NSString *rawLang = [dict[@"lang"] isKindOfClass:[NSString class]] ? dict[@"lang"] : nil;
-                    NSString *srcLang = rawLang.length > 0 ? [rawLang componentsSeparatedByString:@"-"].firstObject : nil;
-                    if (full.length > 0) {
-                        completion(CTSAlignLines(full, chunkLines), srcLang, nil);
-                        return;
-                    }
-                }
-            }
+    [self requestClients5TranslationForChunk:chunkLines sourceLanguage:@"auto" targetLanguage:target completion:^(NSArray<NSString *> * _Nullable outLines, NSString * _Nullable lang, NSError * _Nullable err) {
+        if (outLines && !err) {
+            completion(outLines, lang, nil);
+            return;
         }
-        // Automatic fallback to Google POST APIs
-        [self translateChunkTier2GoogleGTX:chunkLines targetLanguage:target completion:completion];
+        [self translateChunkFallbackMyMemory:chunkLines targetLanguage:target completion:completion];
     }];
-    [task resume];
 }
 
 + (void)translateLines:(NSArray<NSString *> *)lines
@@ -969,14 +1065,13 @@ static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
         return;
     }
 
-    // Small 450-char POST chunks ensure reliable alignment and fast responses
     NSMutableArray<NSArray<NSString *> *> *chunks = [NSMutableArray array];
     NSMutableArray<NSString *> *current = [NSMutableArray array];
     NSUInteger currentLen = 0;
 
     for (NSString *raw in lines) {
         NSString *clean = [raw stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
-        if (current.count > 0 && (currentLen + clean.length + 1) > 450) {
+        if (current.count > 0 && (currentLen + clean.length + 1) > 420) {
             [chunks addObject:[current copy]];
             [current removeAllObjects];
             currentLen = 0;
@@ -1006,7 +1101,7 @@ static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
                 @synchronized (results) {
                     results[i] = outLines;
                     anySuccess = YES;
-                    if (lang.length > 0 && (!detectedLang || [detectedLang isEqualToString:@"ru"])) {
+                    if (lang.length > 0 && (!detectedLang || [detectedLang.lowercaseString hasPrefix:@"ru"])) {
                         detectedLang = lang;
                     }
                 }
@@ -1028,7 +1123,7 @@ static NSString *CTSSynthesizeFallbackOverview(CTSVisualSearchResult *result) {
         for (NSArray<NSString *> *chunkOut in results) {
             [flat addObjectsFromArray:chunkOut];
         }
-        completion([flat copy], detectedLang, nil);
+        completion([flat copy], detectedLang ?: @"en", nil);
     });
 }
 
